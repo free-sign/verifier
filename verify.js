@@ -19,7 +19,9 @@
 // must canonicalize the embedded evidence's canonical_payload byte-identically
 // to how the browser signed it.
 import { canonicalJson } from "./session.js";
-import { upgradeTimestampFromTree } from "./ots-timestamp.js";
+import { auditEvidenceContext } from "./audit-verify.js";
+import { replayBitcoinAttestations, upgradeTimestampFromTree } from "./ots-timestamp.js";
+import { isFreeSignDssAppend } from "./verify-pdf-revision.js";
 
 // -----------------------------------------------------------------------------
 // OID constants — kept byte-identical with the server-side CMS module.
@@ -801,10 +803,9 @@ function sigAlgFriendlyName(oid) {
 
 // Verify a nested CMS SignedData's SignerInfo signature against its own
 // embedded signer cert. Used by the TST check: the TimeStampToken is itself a
-// CMS whose SignerInfo proves the TSA's intent over the TSTInfo. Returns
-// {ok, detail, signerCert} so the caller can also do validity-window checks
-// against TSTInfo.genTime.
-async function verifyInnerCmsSignature(innerCms, innerCmsDer) {
+// CMS whose SignerInfo authenticates the encapsulated TSTInfo. Certificate
+// validity and the timestamp-only purpose are checked at genTime.
+async function verifyInnerCmsSignature(innerCms, eContentBytes, genTime, documentTimestamp) {
   const inSi = innerCms.signerInfo;
   if (!inSi.signedAttrsAsHashed) {
     return { ok: false, detail: "inner CMS has no SignedAttributes" };
@@ -819,10 +820,26 @@ async function verifyInnerCmsSignature(innerCms, innerCmsDer) {
   } else if (inSi.sidSki) {
     signerCert = innerCms.certs.find((c) => c.ski && bytesEq(c.ski, inSi.sidSki)) || null;
   }
-  if (!signerCert) {
-    if (innerCms.certs.length === 1) signerCert = innerCms.certs[0];
-    else return { ok: false, detail: "could not match inner SignerInfo sid to any embedded cert" };
+  if (!signerCert) return { ok: false, detail: "could not match inner SignerInfo sid to any embedded cert" };
+  assertTsaTimeStampingEku(signerCert);
+  if (signerCert.basicConstraintsCa || genTime < signerCert.notBefore || genTime > signerCert.notAfter) {
+    const kind = documentTimestamp ? "document timestamp" : "timestamp";
+    throw new Error(`TSA cert not valid at ${kind} genTime ${genTime.toISOString()}`);
   }
+  const singleAttr = (oid, tag) => {
+    const matches = inSi.signedAttrs.filter((attr) => attr.oid === oid);
+    const attr = matches[0];
+    if (matches.length !== 1 || attr.valueCount !== 1 || attr.valueTlv?.tag !== tag) {
+      throw new Error("Missing or ambiguous timestamp signed attribute " + oid);
+    }
+    return attr;
+  };
+  const ctAttr = singleAttr(OID.contentTypeAttr, 0x06);
+  if (innerCms.encapContentTypeOid !== OID.idCtTstInfo
+      || decodeOid(ctAttr.buf, ctAttr.valueTlv.start, ctAttr.valueTlv.end) !== OID.idCtTstInfo) {
+    throw new Error("Timestamp CMS contentType must be id-ct-TSTInfo");
+  }
+  const mdAttr = singleAttr(OID.messageDigestAttr, 0x04);
   let innerVerifyParams;
   try {
     innerVerifyParams = pickVerifyParams({
@@ -843,38 +860,56 @@ async function verifyInnerCmsSignature(innerCms, innerCmsDer) {
   if (!sigOk) return { ok: false, detail: `${describeAlg(innerVerifyParams, innerSpkiInfo)} signature did not verify against signer cert SPKI`, signerCert };
   // Cross-check the inner messageDigest attr against digest of eContent
   // (TSTInfo, embedded as OCTET STRING under [0] EXPLICIT in encapContentInfo).
-  const mdAttr = findAttr(inSi.signedAttrs, OID.messageDigestAttr);
-  if (mdAttr) {
-    const eContentBytes = extractEContentOctets(innerCmsDer);
-    if (eContentBytes) {
-      const mdHashName = innerVerifyParams.hashName || (DIGEST_INFO[inSi.digestAlgOid] && DIGEST_INFO[inSi.digestAlgOid].name);
-      if (mdHashName) {
-        const expected = await digestBytes(mdHashName, eContentBytes);
-        if (!bytesEq(mdAttr.valueBytes, expected)) {
-          return { ok: false, detail: "inner messageDigest attr does not match digest of eContent", signerCert };
-        }
-      }
-    }
+  const mdHashName = DIGEST_INFO[inSi.digestAlgOid]?.name;
+  if (!mdHashName || !bytesEq(mdAttr.valueBytes, await digestBytes(mdHashName, eContentBytes))) {
+    return { ok: false, detail: "inner messageDigest attr does not match digest of eContent", signerCert };
   }
-  return { ok: true, detail: `${describeAlg(innerVerifyParams, innerSpkiInfo)} verified against ${signerCert.subjectString}`, signerCert };
+  let certBound = false;
+  for (const [oid, defaultHash] of [[OID.signingCertificate, "SHA-1"], [OID.signingCertificateV2, "SHA-256"]]) {
+    if (!findAttr(inSi.signedAttrs, oid)) continue;
+    const attr = singleAttr(oid, 0x30);
+    const certs = childrenOf(attr.buf, attr.valueTlv)[0];
+    const ess = childrenOf(attr.buf, certs)[0];
+    const fields = childrenOf(attr.buf, ess);
+    let hashName = defaultHash;
+    if (oid === OID.signingCertificateV2 && fields[0]?.tag === 0x30) {
+      const algOid = childrenOf(attr.buf, fields.shift())[0];
+      hashName = DIGEST_INFO[decodeOid(attr.buf, algOid.start, algOid.end)]?.name;
+    }
+    if (!hashName || fields[0]?.tag !== 0x04
+        || !bytesEq(attr.buf.subarray(fields[0].start, fields[0].end), await digestBytes(hashName, signerCert.der))) {
+      throw new Error("Timestamp signingCertificate attribute does not match its signer");
+    }
+    certBound = true;
+  }
+  return { ok: true, detail: `${describeAlg(innerVerifyParams, innerSpkiInfo)} verified against ${signerCert.subjectString}`, signerCert, certBound };
 }
 
-// Pull eContent OCTET STRING bytes (the actual encapsulated content) from a
-// CMS ContentInfo DER. Used to compute messageDigest cross-checks for nested
-// CMS instances (e.g. the TSTInfo inside a TimeStampToken).
-function extractEContentOctets(cmsDer) {
-  const ci = readTlv(cmsDer, 0);
-  const ciKids = childrenOf(cmsDer, ci);
-  if (!ciKids[1] || ciKids[1].tag !== 0xa0) return null;
-  const sd = readTlv(cmsDer, ciKids[1].start);
-  const sdKids = childrenOf(cmsDer, sd);
-  // encapContentInfo at sdKids[2] = SEQUENCE { eContentType, [0] EXPLICIT eContent? }
-  const encapKids = childrenOf(cmsDer, sdKids[2]);
-  if (encapKids.length < 2 || encapKids[1].tag !== 0xa0) return null;
-  // Inside [0] EXPLICIT is the OCTET STRING; its content is the actual eContent.
-  const octet = readTlv(cmsDer, encapKids[1].start);
-  if (octet.tag !== 0x04) return null;
-  return cmsDer.slice(octet.start, octet.end);
+// Exact fingerprints of trusted timestamp-only issuing CAs. The Sectigo R41
+// certificate is published in responses from its HTTPS RFC 3161 endpoint.
+// DigiCert pins retain trust for historical FreeSign timestamps.
+const TSA_ISSUER_PINS = [
+  "38b52fe70bdde4ecf34d77498d7cbfe48efd83294dca04de01868f7735d2db79",
+  "ca0b1554ecd901ea19dcad8749e9f2648c8d6dfcea1add9d2c2109415bb82ccd",
+  "281734d4592d1291d27190709cb510b07e22c405d5e0d6119b70e73589f98acf",
+];
+
+export async function verifyTimestampCms(der, { pinnedIssuers = TSA_ISSUER_PINS, documentTimestamp = false, request } = {}) {
+  const { eContent, ...info } = extractTstInfo(der);
+  if (request) assertTimestampRequestBinding(info, request.imprint, request.nonceBytes);
+  const cms = parseCms(der);
+  if (!cms.singleSigner) throw new Error("Timestamp CMS must contain exactly one SignerInfo");
+  const check = await verifyInnerCmsSignature(cms, eContent, info.genTime, documentTimestamp);
+  if (!check.ok) throw new Error(check.detail);
+  const signer = check.signerCert;
+  for (const issuer of cms.certs) {
+    if (!check.certBound || issuer === signer || !bytesEq(signer.issuerDer, issuer.subjectDer)) continue;
+    if (!pinnedIssuers.includes(toHex(await sha256(issuer.der)))) continue;
+    if (!issuer.basicConstraintsCa || !issuer.keyUsageKeyCertSign
+        || info.genTime < issuer.notBefore || info.genTime > issuer.notAfter) continue;
+    if ((await verifyCertSignature(signer, issuer)).ok) return { ...info, ...check, trusted: true };
+  }
+  return { ...info, ...check, trusted: false };
 }
 
 // Strip a leading 0x00 sign byte (DER INTEGER encoding pads positive integers
@@ -971,7 +1006,7 @@ function parseCms(cmsDer) {
   idx += 1;
   // Optional [0] IMPLICIT certs
   const certs = [];
-  if (sdKids[idx].tag === 0xa0) {
+  if (sdKids[idx]?.tag === 0xa0) {
     let cur = sdKids[idx].start;
     while (cur < sdKids[idx].end) {
       const certTlv = readTlv(cmsDer, cur);
@@ -982,14 +1017,16 @@ function parseCms(cmsDer) {
     idx += 1;
   }
   // Optional [1] IMPLICIT crls (skip)
-  if (sdKids[idx].tag === 0xa1) idx += 1;
+  if (sdKids[idx]?.tag === 0xa1) idx += 1;
   // signerInfos SET
   const signerInfosTlv = sdKids[idx];
-  if (signerInfosTlv.tag !== 0x31) throw new Error("expected signerInfos SET");
+  if (signerInfosTlv?.tag !== 0x31) throw new Error("expected signerInfos SET");
+  if (idx !== sdKids.length - 1) throw new Error("unexpected fields after signerInfos");
   const signerInfoTlv = readTlv(cmsDer, signerInfosTlv.start);
   const signerInfo = parseSignerInfo(cmsDer, signerInfoTlv);
 
-  return { version, certs, signerInfo, encapContentTypeOid };
+  const singleSigner = (signerInfoTlv.eocEnd ?? signerInfoTlv.end) === signerInfosTlv.end;
+  return { version, certs, signerInfo, encapContentTypeOid, singleSigner };
 }
 
 // ESSCertIDv2 ::= SEQUENCE {
@@ -1171,6 +1208,7 @@ function parseAttributeSet(buf, setTlv) {
     const valueTlvs = childrenOf(buf, valuesSet);
     out.push({
       oid,
+      valueCount: valueTlvs.length,
       valueTlv: valueTlvs[0],
       valueBytes: valueTlvs[0] ? buf.slice(valueTlvs[0].start, valueTlvs[0].end) : null,
       valueRawWithHeader: valueTlvs[0] ? buf.slice(valueTlvs[0].start - valueTlvs[0].headerLen, valueTlvs[0].end) : null,
@@ -1491,6 +1529,10 @@ async function sha256(bytes) {
 const MAX_PDF_BYTES = 200 * 1024 * 1024;             // 200 MB
 const MAX_SIGNED_REGION_BYTES = 200 * 1024 * 1024;   // matches PDF cap
 const MAX_SIG_DICT_SCAN = 65536;                     // 64 KB window for sig-dict display fields
+const MAX_SIGNATURES = 64;
+const MAX_BYTE_RANGE_CANDIDATES = 4096;
+const MAX_VERIFICATION_BYTES = 512 * 1024 * 1024;
+const MAX_CMS_HEX_CHARS = 2 * 1024 * 1024;
 
 function extractSignatures(pdfBytes) {
   if (pdfBytes.length > MAX_PDF_BYTES) {
@@ -1507,13 +1549,16 @@ function extractSignatures(pdfBytes) {
   const text = new TextDecoder("latin1").decode(pdfBytes);
   const found = [];
   const brRe = /\/ByteRange\s*\[\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*\]/g;
+  let candidates = 0;
+  let verificationBytes = 0;
   let m;
   while ((m = brRe.exec(text)) !== null) {
+    if (++candidates > MAX_BYTE_RANGE_CANDIDATES) throw new Error("Too many PDF ByteRange candidates");
     const a0 = parseInt(m[1], 10);
     const len1 = parseInt(m[2], 10);
     const off2 = parseInt(m[3], 10);
     const len2 = parseInt(m[4], 10);
-    if (a0 < 0 || len1 < 0 || off2 < a0 + len1 || len2 < 0) continue;
+    if (![a0, len1, off2, len2].every(Number.isSafeInteger) || off2 < a0 + len1) continue;
     // Skip an out-of-cap /ByteRange like any other invalid match (continue, not
     // throw): attacker-controlled PDF text can carry a fake oversized /ByteRange
     // literal anywhere — throwing here would abort extraction of the real later
@@ -1522,21 +1567,24 @@ function extractSignatures(pdfBytes) {
     if (len1 + len2 > MAX_SIGNED_REGION_BYTES) continue;
     if (a0 + len1 > pdfBytes.length || off2 + len2 > pdfBytes.length) continue;
     const signedEnd = off2 + len2;
-    // Locate the nearest /Contents <hex> within ±MAX_SIG_DICT_SCAN of this
-    // /ByteRange. Tries forward first (most common), then backward.
-    const span = findContentsSpan(text, m.index, MAX_SIG_DICT_SCAN);
+    const declarationEnd = m.index + m[0].length;
+    if (!((m.index >= a0 && declarationEnd <= a0 + len1)
+      || (m.index >= off2 && declarationEnd <= signedEnd))) continue;
+    // Validate the /Contents field at the exact declared gap.
+    const span = findContentsSpan(text, m.index, a0 + len1, off2 - 1);
     if (!span) continue;
     if (span.ltIdx !== a0 + len1 || span.gtIdx + 1 !== off2) continue;
+    if (span.hexEnd - span.hexStart > MAX_CMS_HEX_CHARS) throw new Error("PDF signature CMS size limit");
     let cmsDer;
     try {
       cmsDer = trimTrailingZeros(hexToBytes(text.slice(span.hexStart, span.hexEnd)));
     } catch {
       continue;
     }
-    // Compute signed region = [a0..a0+len1) + [off2..off2+len2).
-    const signed = new Uint8Array(len1 + len2);
-    signed.set(pdfBytes.slice(a0, a0 + len1), 0);
-    signed.set(pdfBytes.slice(off2, off2 + len2), len1);
+    verificationBytes += len1 + len2;
+    if (found.length >= MAX_SIGNATURES || verificationBytes > MAX_VERIFICATION_BYTES) {
+      throw new Error("PDF cumulative signature verification limit");
+    }
     const located = locateSignatureDictionary(text, m.index, span.hexStart);
     const sigDictText = located.text;
     found.push({
@@ -1545,7 +1593,7 @@ function extractSignatures(pdfBytes) {
       byteRangeEnd: signedEnd,
       hasUnsignedAppend: false,
       cmsDer,
-      signedRegion: signed,
+      pdfBytes,
       bracketStart: span.ltIdx,
       bracketEnd: span.gtIdx,
       sigDictText,
@@ -1555,98 +1603,39 @@ function extractSignatures(pdfBytes) {
       rawDocTimestampClaim: sigDictText.length === 0 && located.claim,
     });
   }
+  const latestEnd = Math.max(0, ...found.map((sig) => sig.byteRangeEnd));
+  const earliest = found.reduce((min, sig) =>
+    sig.byteRange.a === 0 ? Math.min(min, sig.byteRangeEnd) : min, Infinity);
+  const dssAppend = latestEnd > 0 && latestEnd < pdfBytes.length && isFreeSignDssAppend(pdfBytes, latestEnd);
   for (const sig of found) {
-    const hasLaterSignedRevision = found.some((other) => other.byteRangeEnd > sig.byteRangeEnd);
-    // Trailing bytes after the last signed revision are an unsigned append —
-    // UNLESS they are a benign PAdES-B-LT /DSS (LTV) incremental update. FreeSign's
-    // own signing flow appends a /DSS revision (leaf+CA certs, CRLs, re-emitted
-    // Catalog) AFTER the signature, because the leaf cert is minted during /seal
-    // once the ByteRange is already frozen. That is legitimate and must not be
-    // reported as a tampering append (it would otherwise abort selfVerifySealedPdf
-    // and break the ceremony). isBenignDssAppend() recognises a DSS/LTV-only tail
-    // and still rejects any tail that adds content or a new (unsigned) signature.
-    const trailingAppend = sig.byteRangeEnd !== pdfBytes.length && !hasLaterSignedRevision;
-    sig.hasUnsignedAppend = trailingAppend
-      && !isBenignDssAppend(text, sig.byteRangeEnd);
-  }
-  // PAdES-B-LTA is a document timestamp whose ByteRange covers an earlier
-  // signature that itself extracted (valid /ByteRange + /Contents). Deciding
-  // this from raw "/Type /Sig" text would treat a mention of those words in
-  // page content as an archival timestamp.
-  for (const sig of found) {
-    sig.coversPriorSignature = found.some((other) =>
-      other !== sig
-      && other.byteRangeEnd <= sig.byteRangeEnd
-      && byteRangeCoversInterval(sig.byteRange, other.byteRange.a, other.byteRangeEnd)
-    );
+    sig.historicalRevision = sig.byteRangeEnd < latestEnd;
+    sig.hasDssAppend = dssAppend && !sig.historicalRevision;
+    sig.hasUnsignedAppend = !sig.historicalRevision && !sig.hasDssAppend && latestEnd < pdfBytes.length;
+    sig.coversPriorSignature = earliest < sig.byteRangeEnd
+      && byteRangeCoversInterval(sig.byteRange, 0, earliest);
   }
   return found;
 }
 
-// True iff the bytes after `fromOffset` are ONLY a PAdES-B-LT /DSS (LTV)
-// incremental update — a /DSS dictionary plus cert/CRL streams and a re-emitted
-// Catalog, with no new signature and no new document content. Used so the
-// verifier (and the in-ceremony self-check) accept FreeSign's own DSS revision
-// while still rejecting any other unsigned append. Conservative: the tail MUST
-// declare a /DSS dict and MUST NOT introduce a new signature (/ByteRange,
-// /Type /Sig) or new renderable content (/Type /Page, /Type /XObject, /Annots).
-function isBenignDssAppend(text, fromOffset) {
-  const tail = text.slice(fromOffset);
-  // Must actually carry DSS/LTV material — otherwise it is not an LTV revision.
-  if (!/\/DSS\b/.test(tail) && !/\/Type\s*\/DSS\b/.test(tail)) return false;
-  // A new signature in the tail is never benign here: a real later signature is
-  // already represented by hasLaterSignedRevision, so any /ByteRange or /Type /Sig
-  // appearing after the signed region without its own covering revision is an
-  // unsigned-append attempt to smuggle a signature.
-  if (/\/ByteRange\b/.test(tail)) return false;
-  if (/\/Type\s*\/Sig\b/.test(tail)) return false;
-  // No new renderable content / structure may be introduced after the signature.
-  if (/\/Type\s*\/Page\b/.test(tail)) return false;
-  if (/\/Type\s*\/XObject\b/.test(tail)) return false;
-  if (/\/Annots\b/.test(tail)) return false;
-  return true;
+// Allocate one contiguous range only while checking this signature.
+function materializeSignedRegion(sig) {
+  if (!sig.pdfBytes) return sig.signedRegion;
+  const { a, len1, off2, len2 } = sig.byteRange;
+  const data = new Uint8Array(len1 + len2);
+  data.set(sig.pdfBytes.subarray(a, a + len1));
+  data.set(sig.pdfBytes.subarray(off2, off2 + len2), len1);
+  return data;
 }
 
-// Find the /Contents <hex> span nearest to byteRangeIdx — search forward
-// first (common case), then backward. Returns {ltIdx, gtIdx, hexStart, hexEnd}
-// or null. Skips PDF literal strings (...) so /Contents (something with <
-// inside) doesn't fool the locator.
-function findContentsSpan(text, byteRangeIdx, window) {
-  // Forward search.
-  let fwd = text.indexOf("/Contents", byteRangeIdx);
-  if (fwd !== -1 && fwd - byteRangeIdx > window) fwd = -1;
-  if (fwd !== -1) {
-    const span = readContentsHex(text, fwd);
-    if (span) return span;
-  }
-  // Backward search — find LAST /Contents before byteRangeIdx.
-  const earliest = Math.max(0, byteRangeIdx - window);
-  let bwd = -1;
-  let scan = earliest;
-  while (true) {
-    const idx = text.indexOf("/Contents", scan);
-    if (idx === -1 || idx >= byteRangeIdx) break;
-    bwd = idx;
-    scan = idx + 1;
-  }
-  if (bwd !== -1) {
-    const span = readContentsHex(text, bwd);
-    if (span) return span;
-  }
-  return null;
-}
-
-function readContentsHex(text, contentsIdx) {
-  // After "/Contents", PDF allows either <hex> or (literal) form. For PAdES
-  // signatures the binary CMS is always <hex>. Skip whitespace, look for `<`.
-  let i = contentsIdx + "/Contents".length;
-  while (i < text.length && /\s/.test(text[i])) i += 1;
-  if (text[i] !== "<") return null;
-  // Reject the <<...>> dict open token (two angle brackets in a row).
-  if (text[i + 1] === "<") return null;
-  const ltIdx = i;
-  const gtIdx = text.indexOf(">", ltIdx + 1);
-  if (gtIdx === -1) return null;
+// Validate the declared hole without scanning for an end delimiter.
+function findContentsSpan(text, byteRangeIdx, ltIdx, gtIdx) {
+  if (gtIdx <= ltIdx || text[ltIdx] !== "<" || text[gtIdx] !== ">") return null;
+  const earliest = Math.max(0, ltIdx - MAX_SIG_DICT_SCAN, byteRangeIdx - MAX_CMS_HEX_CHARS - MAX_SIG_DICT_SCAN);
+  let end = ltIdx;
+  while (end > earliest && PDF_WS_RE.test(text[end - 1])) end--;
+  const name = "/Contents";
+  if (end - name.length < earliest || text.slice(end - name.length, end) !== name
+      || end - name.length - byteRangeIdx > MAX_SIG_DICT_SCAN) return null;
   return { ltIdx, gtIdx, hexStart: ltIdx + 1, hexEnd: gtIdx };
 }
 
@@ -1661,8 +1650,12 @@ function locateSignatureDictionary(text, byteRangeIdx, contentsHexStart) {
   // real object. The same forward lexer then reads that dictionary. If its
   // close is past the walk limit, direct /Type /DocTimeStamp and
   // /SubFilter /ETSI.RFC3161 already seen on that dictionary still count.
+  const offset = Math.max(0, byteRangeIdx - MAX_SIG_DICT_SCAN);
+  text = text.slice(offset, byteRangeIdx + 2 * 1024 * 1024);
+  byteRangeIdx -= offset;
+  contentsHexStart -= offset;
   let cursor = byteRangeIdx;
-  while (cursor > 0) {
+  for (let depth = 0; cursor > 0 && depth < 16; depth++) {
     const open = findEnclosingDictOpen(text, cursor);
     if (open < 0) break;
     const walked = innermostDictWithDirectKeys(text, open, byteRangeIdx, null);
@@ -1685,14 +1678,10 @@ function locateSignatureDictionary(text, byteRangeIdx, contentsHexStart) {
 function findEnclosingDictOpen(text, fromIdx) {
   let depth = 0;
   let i = fromIdx - 1;
+  const commentState = { start: Infinity };
   while (i >= 0) {
-    const lineBreak = Math.max(text.lastIndexOf("\n", i), text.lastIndexOf("\r", i));
-    const lineStart = lineBreak < 0 ? 0 : lineBreak + 1;
-    const pct = text.indexOf("%", lineStart);
-    // A ")" between "%" and here is a string ending, not a comment. Comments
-    // in these dictionaries do not rely on a paren to be recognized: the "%"
-    // is the closest marker on the line.
-    if (pct !== -1 && pct <= i && !text.slice(pct, i + 1).includes(")")) {
+    const pct = backwardCommentStart(text, i, commentState);
+    if (pct !== -1) {
       i = pct - 1;
       continue;
     }
@@ -1744,11 +1733,10 @@ function skipLiteralBackward(text, closeIdx) {
 
 function findObjKeywordBackward(text, fromIdx) {
   let i = fromIdx - 1;
+  const commentState = { start: Infinity };
   while (i >= 2) {
-    const lineBreak = Math.max(text.lastIndexOf("\n", i), text.lastIndexOf("\r", i));
-    const lineStart = lineBreak < 0 ? 0 : lineBreak + 1;
-    const pct = text.indexOf("%", lineStart);
-    if (pct !== -1 && pct <= i && !text.slice(pct, i + 1).includes(")")) {
+    const pct = backwardCommentStart(text, i, commentState);
+    if (pct !== -1) {
       i = pct - 1;
       continue;
     }
@@ -1760,6 +1748,22 @@ function findObjKeywordBackward(text, fromIdx) {
     i -= 1;
   }
   return -1;
+}
+
+function backwardCommentStart(text, index, state) {
+  if (index < state.start) {
+    let start = index;
+    while (start >= 0 && text[start] !== "\n" && text[start] !== "\r") start--;
+    state.start = start + 1;
+    const line = text.slice(start + 1, index + 1);
+    const mark = line.indexOf("%");
+    const close = mark === -1 ? -1 : line.indexOf(")", mark);
+    state.mark = mark === -1 ? -1 : state.start + mark;
+    state.close = close === -1 ? Infinity : state.start + close;
+  }
+  // A ")" between "%" and here is the end of a string, so this is not a
+  // comment. This preserves the backward lexer's existing treatment.
+  return state.mark >= 0 && state.mark <= index && index < state.close ? state.mark : -1;
 }
 
 function objKeywordAt(text, at) {
@@ -2216,8 +2220,18 @@ function byteRangeCoversInterval(byteRange, start, end) {
 // two of them, once the SignedAttributes anchor landed. Everything else about
 // the verdict is unchanged; an un-upgraded calendar proof simply stays
 // "waiting" instead of resolving to a block hash.
-async function verifySignature(sig, { skipOtsCalendarUpgrade = false } = {}) {
+async function verifySignature(sig, { skipOtsCalendarUpgrade = false, otsSignal } = {}) {
   const cms = parseCms(sig.cmsDer);
+  if (!cms.singleSigner) return parseErrorResult("Multiple CMS SignerInfos are unsupported", { review: true });
+  let signedRegion;
+  const digests = new Map();
+  function digestSignedRegion(algorithm) {
+    if (!digests.has(algorithm)) {
+      signedRegion ??= materializeSignedRegion(sig);
+      digests.set(algorithm, digestBytes(algorithm, signedRegion));
+    }
+    return digests.get(algorithm);
+  }
   const si = cms.signerInfo;
   const isDocTs = isPdfDocumentTimestamp(cms);
   const docTsMismatch = !isDocTs && dictionaryClaimsDocumentTimestamp(sig);
@@ -2268,6 +2282,8 @@ async function verifySignature(sig, { skipOtsCalendarUpgrade = false } = {}) {
   let tstSignedAt = null;
   let tstInfoEarly = null;
   let tstAttrEarly = null;
+  let signatureTst = null;
+  let signatureTstError = null;
   if (isDocTs) {
     try {
       tstInfoEarly = extractTstInfo(sig.cmsDer);
@@ -2279,10 +2295,16 @@ async function verifySignature(sig, { skipOtsCalendarUpgrade = false } = {}) {
     tstAttrEarly = findAttr(si.unsignedAttrs, OID.signatureTimeStampToken);
     if (tstAttrEarly) {
       try {
-        tstInfoEarly = extractTstInfo(tstAttrEarly.valueRawWithHeader);
-        tstSignedAt = tstInfoEarly.genTime;
-      } catch {
-        // leave tstSignedAt null; the TST check below will report the parse error
+        signatureTst = await verifyTimestampCms(tstAttrEarly.valueRawWithHeader);
+        const algorithm = DIGEST_INFO[signatureTst.imprintHashOid];
+        if (!algorithm || !bytesEq(signatureTst.imprint, await digestBytes(algorithm.name, si.signatureBytes))) {
+          throw new Error("TST messageImprint does not match the outer signature");
+        }
+        // Only a trusted, signature-bound TST can determine certificate
+        // validity or date an OpenTimestamps/PQ commitment.
+        if (signatureTst.trusted) tstSignedAt = signatureTst.genTime;
+      } catch (error) {
+        signatureTstError = error;
       }
     }
   }
@@ -2308,9 +2330,6 @@ async function verifySignature(sig, { skipOtsCalendarUpgrade = false } = {}) {
     if (docTsMismatch) throw new Error(DOC_TS_CONTENT_MISMATCH);
     if (sig.byteRange?.a !== 0) {
       throw new Error("ByteRange starts after offset 0 — unsigned leading PDF bytes could affect the displayed document");
-    }
-    if (sig.hasUnsignedAppend) {
-      throw new Error(`ByteRange ends at byte ${sig.byteRangeEnd}, but the current PDF is ${sig.pdfLength} bytes; unsigned bytes were appended after the signed revision`);
     }
     if (!si.signedAttrsAsHashed) throw new Error("SignedAttributes missing");
     if (!si.digestAlgOid) throw new Error("SignerInfo.digestAlgorithm missing");
@@ -2388,8 +2407,7 @@ async function verifySignature(sig, { skipOtsCalendarUpgrade = false } = {}) {
     let actualMd;
     let mdCovers;
     if (isDocTs) {
-      const tstInfoBytes = extractEContentOctets(sig.cmsDer);
-      if (!tstInfoBytes) throw new Error("document timestamp is missing its encapsulated TSTInfo");
+      const { eContent: tstInfoBytes } = tstInfoEarly || extractTstInfo(sig.cmsDer);
       actualMd = await digestBytes(mdHashName, tstInfoBytes);
       signerDigest = { name: mdHashName, hex: toHex(actualMd) };
       if (!bytesEq(expectedMd, actualMd)) {
@@ -2397,7 +2415,7 @@ async function verifySignature(sig, { skipOtsCalendarUpgrade = false } = {}) {
       }
       mdCovers = "encapsulated TSTInfo";
     } else {
-      actualMd = await digestBytes(mdHashName, sig.signedRegion);
+      actualMd = await digestSignedRegion(mdHashName);
       if (!bytesEq(expectedMd, actualMd)) {
         throw new Error(`messageDigest (${mdHashName}) does not match ByteRange digest — document was modified after signing`);
       }
@@ -2437,6 +2455,10 @@ async function verifySignature(sig, { skipOtsCalendarUpgrade = false } = {}) {
     extras.push(`contentType attr = ${ctValOid}`);
     const signerLabel = isDocTs ? "the TSA certificate" : "leaf SPKI";
     cmsDetail = `${algLabel} over SignedAttributes verifies against ${signerLabel}; messageDigest attr matches ${mdHashName}(${mdCovers}) (${toHex(actualMd).slice(0, 16)}…); ${extras.join("; ")}.`;
+    if (sig.hasUnsignedAppend) {
+      cmsState = "fail";
+      cmsDetail += ` ByteRange ends at byte ${sig.byteRangeEnd}; unsigned bytes were appended after the signed revision and have not been verified.`;
+    }
   } catch (e) {
     cmsDetail = "FAILED: " + e.message;
   }
@@ -2461,6 +2483,7 @@ async function verifySignature(sig, { skipOtsCalendarUpgrade = false } = {}) {
   let chainOk = false;
   let chainDetail = "";
   let tsaUnanchored = false;
+  let freeSignCaPinned = false;
   let caArchivedSha256 = null;
   try {
     const selfSigned = bytesEq(leaf.issuerDer, leaf.subjectDer);
@@ -2498,7 +2521,7 @@ async function verifySignature(sig, { skipOtsCalendarUpgrade = false } = {}) {
       } else {
         // We can't cryptographically verify the chain without the issuer cert,
         // but we CAN report the bind shape so the user knows what to look up.
-        chainState = "info";
+        chainState = "warn";
         chainDetail = `Leaf cert subject "${leaf.subjectString}", issuer "${leaf.issuerString}". Intermediate / root NOT embedded in CMS — for AATL- or EUTL-anchored signatures the chain terminates in the verifier's local trust store. This page cannot complete path validation without the issuer cert; treat this as "structure looks plausible, trust depends on whether you have the issuer in your local store".`;
       }
     } else {
@@ -2530,6 +2553,7 @@ async function verifySignature(sig, { skipOtsCalendarUpgrade = false } = {}) {
           if (!caStatus) {
             throw new Error("embedded CA cert does not match this deployment's pinned FreeSign CA fingerprint");
           }
+          freeSignCaPinned = true;
           if (caStatus === "archived") caArchivedSha256 = caSha256;
         }
       }
@@ -2578,12 +2602,12 @@ async function verifySignature(sig, { skipOtsCalendarUpgrade = false } = {}) {
   // declares, not assumed SHA-256. Either form also requires the TST
   // SignerInfo signature to verify against the embedded TSA cert, and that
   // cert to be valid at TSTInfo.genTime.
-  // (Trust-root validation of the TSA cert chain is delegated — Adobe Reader
-  // has DigiCert/Sectigo/etc. in its store; this page reports the TSA cert
-  // subject and lets the user / their downstream policy decide.)
+  // The verifier can authenticate the issuer against its timestamping CA
+  // pins. Other cryptographically intact timestamps need policy review.
   // PAdES-B-B is valid PAdES — it just doesn't carry a TST. Absent → INFO.
   let tstState = "fail";
   let tstOk = false;
+  let documentTsaTrusted = false;
   let tstDetail = "";
   try {
     if (docTsMismatch) throw new Error(DOC_TS_CONTENT_MISMATCH);
@@ -2597,7 +2621,7 @@ async function verifySignature(sig, { skipOtsCalendarUpgrade = false } = {}) {
       const tstInfo = tstInfoEarly || extractTstInfo(sig.cmsDer);
       const imprintHashInfo = DIGEST_INFO[tstInfo.imprintHashOid];
       if (!imprintHashInfo) throw new Error("unsupported document timestamp messageImprint hash OID " + tstInfo.imprintHashOid);
-      const docDigest = await digestBytes(imprintHashInfo.name, sig.signedRegion);
+      const docDigest = await digestSignedRegion(imprintHashInfo.name);
       const imprintHex = toHex(tstInfo.imprint);
       const signerNote = signerDigest
         ? `CMS signer digest ${signerDigest.name} = ${signerDigest.hex.slice(0, 16)}…`
@@ -2605,55 +2629,40 @@ async function verifySignature(sig, { skipOtsCalendarUpgrade = false } = {}) {
       if (!bytesEq(tstInfo.imprint, docDigest)) {
         throw new Error(`document timestamp messageImprint (${imprintHashInfo.name} = ${imprintHex.slice(0, 16)}…) does not match ${imprintHashInfo.name}(ByteRange) — document was modified after the timestamp. ${signerNote}`);
       }
-      const tsaCheck = await verifyInnerCmsSignature(cms, sig.cmsDer);
-      if (!tsaCheck.ok) throw new Error("document timestamp SignerInfo signature did not verify: " + tsaCheck.detail);
-      if (!tsaCheck.signerCert) throw new Error("document timestamp has no TSA certificate");
-      assertTsaTimeStampingEku(tsaCheck.signerCert);
-      const genTime = tstInfo.genTime || tstSignedAt;
-      if (genTime && tsaCheck.signerCert) {
-        const tsa = tsaCheck.signerCert;
-        if (genTime < tsa.notBefore || genTime > tsa.notAfter) {
-          throw new Error("TSA cert not valid at document timestamp genTime " + genTime.toISOString());
-        }
+      const tsaCheck = await verifyTimestampCms(sig.cmsDer, { documentTimestamp: true });
+      const genTime = tsaCheck.genTime;
+      documentTsaTrusted = tsaCheck.trusted;
+      tsaUnanchored = !documentTsaTrusted;
+      if (documentTsaTrusted) {
+        chainState = "ok";
+        chainOk = true;
+        chainDetail = "TSA signer chains to a pinned timestamping CA at genTime.";
       }
       if (genTime) tstSignedAt = genTime;
       const tsaSubject = tsaCheck.signerCert ? tsaCheck.signerCert.subjectString : "(no TSA cert embedded)";
       tstState = "ok";
       tstOk = true;
-      tstDetail = `RFC 3161 document timestamp cryptographically verified. TSA: ${tsaSubject}. genTime: ${genTime ? genTime.toISOString() : "(unparsed)"}. ${signerNote}. messageImprint ${imprintHashInfo.name} = ${imprintHex.slice(0, 16)}… matches ${imprintHashInfo.name}(ByteRange). Timestamp token signature: ${tsaCheck.detail}. A document timestamp is the TimeStampToken itself (eContentType id-ct-TSTInfo): the CMS signer digest covers the encapsulated TSTInfo, and TSTInfo.messageImprint covers the signed revision. Those two digests are independent. Trust-anchor decision for the TSA cert (AATL / EUTL / private trust list) is left to the verifier's policy layer.`;
+      const trust = tsaCheck.trusted ? "The TSA chains to a pinned timestamping CA." : "The TSA is not trust-anchored.";
+      tstDetail = `RFC 3161 document timestamp cryptographically verified. TSA: ${tsaSubject}. genTime: ${genTime.toISOString()}. ${signerNote}. messageImprint ${imprintHashInfo.name} = ${imprintHex.slice(0, 16)}… matches ${imprintHashInfo.name}(ByteRange). Timestamp token signature: ${tsaCheck.detail}. A document timestamp is the TimeStampToken itself (eContentType id-ct-TSTInfo): the CMS signer digest covers the encapsulated TSTInfo, and TSTInfo.messageImprint covers the signed revision. Those two digests are independent. ${trust}`;
     } else if (!tstAttrEarly) {
       tstState = "info";
       tstDetail = "No RFC 3161 TimeStampToken embedded. This is a PAdES-B-B signature — valid PAdES, just without an embedded TSA timestamp. The signingTime attribute (if present) is signer-claimed, not third-party attested. Many B-B signatures get an LTV/T upgrade later.";
     } else {
-      const tstCmsDer = tstAttrEarly.valueRawWithHeader;
-      const tstCms = parseCms(tstCmsDer);
-      const tstInfo = tstInfoEarly || extractTstInfo(tstCmsDer);
-      // (a) messageImprint cross-check.
-      const imprintHashInfo = DIGEST_INFO[tstInfo.imprintHashOid];
-      if (!imprintHashInfo) throw new Error("unsupported TST messageImprint hash OID " + tstInfo.imprintHashOid);
-      const outerSigDigest = await digestBytes(imprintHashInfo.name, si.signatureBytes);
-      if (!bytesEq(tstInfo.imprint, outerSigDigest)) {
-        throw new Error(`TST messageImprint does not match ${imprintHashInfo.name}(outer signature)`);
-      }
-      // (b) TST's own SignerInfo signature must verify against the TSA cert.
-      const tsaCheck = await verifyInnerCmsSignature(tstCms, tstCmsDer);
-      if (!tsaCheck.ok) throw new Error("TST SignerInfo signature did not verify: " + tsaCheck.detail);
-      // (c) TSA cert validity window covers TSTInfo.genTime.
-      if (tstSignedAt && tsaCheck.signerCert) {
-        const tsa = tsaCheck.signerCert;
-        if (tstSignedAt < tsa.notBefore || tstSignedAt > tsa.notAfter) {
-          throw new Error("TSA cert not valid at TST genTime " + tstSignedAt.toISOString());
-        }
-      }
-      const tsaSubject = tsaCheck.signerCert ? tsaCheck.signerCert.subjectString : "(no TSA cert embedded)";
-      tstState = "ok";
-      tstOk = true;
-      tstDetail = `RFC 3161 TimeStampToken cryptographically verified. TSA: ${tsaSubject}. genTime: ${tstSignedAt ? tstSignedAt.toISOString() : "(unparsed)"}. messageImprint matches ${imprintHashInfo.name}(outer signature). TST SignerInfo signature: ${tsaCheck.detail}. Trust-anchor decision for the TSA cert (AATL / EUTL / private trust list) is left to the verifier's policy layer.`;
+      if (signatureTstError) throw signatureTstError;
+      tstState = signatureTst.trusted ? "ok" : "warn";
+      tstOk = signatureTst.trusted;
+      const trust = signatureTst.trusted
+        ? "The TSA certificate chains to a pinned timestamping CA."
+        : "The TSA is not trust-anchored. Its genTime is not used as signing time.";
+      tstDetail = `RFC 3161 token bound to the outer signature. TSA: ${signatureTst.signerCert.subjectString}. genTime: ${signatureTst.genTime.toISOString()}. ${trust}`;
     }
   } catch (e) {
+    if (isDocTs) tstSignedAt = null;
     tstDetail = "FAILED: " + e.message;
   }
 
+  const byteRangeDigest = await digestSignedRegion("SHA-256");
+  signedRegion = null;
   // ---- Check 4: OpenTimestamps / Bitcoin anchor (FreeSign-specific bonus).
   // No other signing vendor embeds this attribute today. The OTS attribute
   // itself is just a commitment — anyone can synthesize one with the right
@@ -2662,7 +2671,7 @@ async function verifySignature(sig, { skipOtsCalendarUpgrade = false } = {}) {
   //   - Absent → INFO ("not a FreeSign signature, this anchor doesn't apply").
   //   - Calendar-only present, no Bitcoin attestation yet → INFO ("provisional,
   //     calendar promise to upgrade; this verifier won't call it green").
-  //   - Bitcoin attestation present + block hash resolvable → OK.
+  //   - Replayable Bitcoin attestation whose digest matches the block Merkle root → OK.
   //   - Malformed / digest mismatch / etc. → FAIL.
   let otsState = "fail";
   let otsOk = false;
@@ -2676,9 +2685,10 @@ async function verifySignature(sig, { skipOtsCalendarUpgrade = false } = {}) {
     } else {
       if (otsAttr.valueTlv.tag !== 0x04) throw new Error("OTS attribute value is not OCTET STRING");
       const otsBytes = otsAttr.valueBytes;
-      const docDigest = await sha256(sig.signedRegion);
       const signingTimeMs = tstSignedAt ? tstSignedAt.getTime() : (signerClaimedAt ? signerClaimedAt.getTime() : null);
-      const otsEval = await evaluateEmbeddedOtsProof(otsBytes, docDigest, { signingTimeMs, skipCalendarUpgrade: skipOtsCalendarUpgrade });
+      const otsEval = await evaluateEmbeddedOtsProof(otsBytes, byteRangeDigest, {
+        signingTimeMs, skipCalendarUpgrade: skipOtsCalendarUpgrade, signal: otsSignal,
+      });
       otsState = otsEval.state;
       otsOk = otsEval.ok;
       otsDetail = otsEval.detail;
@@ -2741,6 +2751,7 @@ async function verifySignature(sig, { skipOtsCalendarUpgrade = false } = {}) {
         signingTimeMs: signingTimeMsForSa,
         commitmentLabel: "SHA-256(SignedAttributes)",
         skipCalendarUpgrade: skipOtsCalendarUpgrade,
+        signal: otsSignal,
       });
       otsSignedAttrsState = saEval.state;
       otsSignedAttrsBlockHash = saEval.blockHash;
@@ -2769,7 +2780,8 @@ async function verifySignature(sig, { skipOtsCalendarUpgrade = false } = {}) {
   } else if (otsSignedAttrsState === "fail") {
     otsSignedAttrsState = "warn";
     otsSignedAttrsDetail += " The classical signature above is intact, so this attribute — which is not covered by it and can be appended by anyone — is ignored rather than treated as evidence against the document.";
-    if (otsState === "ok") otsState = "warn";
+    if (otsState !== "fail") otsState = "warn";
+    otsOk = false;
   }
   otsDetail = `${otsDetail} ${otsSignedAttrsDetail}`.trim();
 
@@ -2989,7 +3001,6 @@ async function verifySignature(sig, { skipOtsCalendarUpgrade = false } = {}) {
   // PAdES: TST genTime is AUTHORITATIVE when present; signer-claimed time is
   // unattested. Display order corrected (issue #25 from /cr): TST first.
   const displayTime = tstSignedAt || signerClaimedAt;
-  const byteRangeDigest = await sha256(sig.signedRegion);
   const sigDict = sig.sigDictText || "";
   const sigDictName = parseSigDictField(sigDict, "Name");
   const sigDictContact = parseSigDictField(sigDict, "ContactInfo");
@@ -3016,7 +3027,7 @@ async function verifySignature(sig, { skipOtsCalendarUpgrade = false } = {}) {
       signerContact: sigDictContact || "(none)",
       signingTime: displayTime ? displayTime.toISOString() : "(unknown)",
       signingTimeSource: isDocTs && tstSignedAt
-        ? "document timestamp (cryptographically valid; TSA not trust-anchored)"
+        ? (documentTsaTrusted ? "document timestamp (trusted TSA)" : "document timestamp (cryptographically valid; TSA not trust-anchored)")
         : (tstSignedAt ? "TST (third-party attested)" : (signerClaimedAt ? "signer-claimed (unattested)" : "(unknown)")),
       byteRangeSha256: toHex(byteRangeDigest),
       // A document timestamp is not a PAdES-B-B/B-T signature. On its own it
@@ -3024,17 +3035,23 @@ async function verifySignature(sig, { skipOtsCalendarUpgrade = false } = {}) {
       // earlier document timestamp) is the archival half of PAdES-B-LTA.
       cmsProfile: isDocTs
         ? (sig.coversPriorSignature ? "PAdES-B-LTA document timestamp" : "document timestamp")
-        : (tstOk ? "PAdES-B-T" : "PAdES-B-B"),
+        : (tstOk ? "PAdES-B-T" : (tstAttrEarly ? "signature timestamp (review)" : "PAdES-B-B")),
+      signedCoverage: sig.hasUnsignedAppend ? "Earlier signed revision — unverified unsigned changes"
+        : sig.historicalRevision ? "Earlier signed revision — later signatures have separate coverage"
+        : sig.hasDssAppend ? "Signed revision + structural DSS-only update"
+        : "Entire current revision",
       documentTimestamp: isDocTs,
       sigAlg: sigAlgLabel,
-      caSubject: ca ? ca.subjectString : (chainState === "info" ? "(not embedded — verify externally)" : "(missing)"),
+      caSubject: ca ? ca.subjectString : (!bytesEq(leaf.issuerDer, leaf.subjectDer) ? "(not embedded — verify externally)" : "(missing)"),
+      selfSignedCertificate: bytesEq(leaf.issuerDer, leaf.subjectDer),
       ...(caArchivedSha256 ? { caArchived: true, caSha256: caArchivedSha256 } : {}),
       platformSeal: looksLikePlatformSeal(leaf),
       ...(tsaUnanchored ? { tsaUnanchored: true } : {}),
     },
     checks: {
-      cms:   { ok: cmsOk,   state: cmsState,   detail: cmsDetail },
-      chain: { ok: chainOk, state: chainState, detail: chainDetail },
+      cms:   { ok: cmsOk && !sig.hasUnsignedAppend, state: cmsState, detail: cmsDetail },
+      chain: { ok: chainOk, state: chainState, detail: chainDetail,
+        trustAnchored: chainOk && (documentTsaTrusted || freeSignCaPinned), freeSignTrustAnchored: chainOk && freeSignCaPinned },
       tst:   { ok: tstOk,   state: tstState,   detail: tstDetail },
       ots:   {
         ok: otsOk, state: otsState, detail: otsDetail, blockHash: otsBlockHash,
@@ -3085,7 +3102,7 @@ export function parsePqSignature(attr) {
   };
 }
 
-function extractTstInfo(tstContentInfoDer) {
+export function extractTstInfo(tstContentInfoDer) {
   // ContentInfo { OID id-signedData, [0] EXPLICIT SignedData }
   // Per RFC 3161 §2.4.2 TSTInfo ::= SEQUENCE {
   //   version    INTEGER,
@@ -3097,39 +3114,75 @@ function extractTstInfo(tstContentInfoDer) {
   // Issue #26 from /cr: assert tag conformance per child position. A
   // non-conformant emitter that shifts offsets must FAIL rather than read
   // garbage as the imprint.
+  if (tstContentInfoDer.length > 64 * 1024) throw new Error("TimeStampToken oversized");
   const ci = readTlv(tstContentInfoDer, 0);
-  if (ci.tag !== 0x30) throw new Error("TST ContentInfo not SEQUENCE");
+  if (ci.tag !== 0x30 || (ci.eocEnd ?? ci.end) !== tstContentInfoDer.length) throw new Error("Invalid TST ContentInfo SEQUENCE");
   const ciKids = childrenOf(tstContentInfoDer, ci);
-  if (ciKids[1].tag !== 0xa0) throw new Error("TST ContentInfo missing [0] EXPLICIT content");
-  const sd = readTlv(tstContentInfoDer, ciKids[1].start);
-  if (sd.tag !== 0x30) throw new Error("TST SignedData not SEQUENCE");
+  if (ciKids.length !== 2 || ciKids[0].tag !== 0x06
+      || decodeOid(tstContentInfoDer, ciKids[0].start, ciKids[0].end) !== OID.cmsSignedData
+      || ciKids[1].tag !== 0xa0) throw new Error("Invalid TST ContentInfo");
+  const [sd, ...extra] = childrenOf(tstContentInfoDer, ciKids[1]);
+  if (sd?.tag !== 0x30 || extra.length) throw new Error("TST SignedData not SEQUENCE");
   const sdKids = childrenOf(tstContentInfoDer, sd);
   const enc = sdKids[2];
-  if (enc.tag !== 0x30) throw new Error("TST encapContentInfo not SEQUENCE");
+  if (sdKids[0]?.tag !== 0x02 || sdKids[1]?.tag !== 0x31 || enc?.tag !== 0x30) {
+    throw new Error("Invalid TST SignedData fields");
+  }
   const encKids = childrenOf(tstContentInfoDer, enc);
   const wrapper = encKids[1];
-  if (wrapper.tag !== 0xa0) throw new Error("expected [0] EXPLICIT eContent");
-  const octet = readTlv(tstContentInfoDer, wrapper.start);
-  if (octet.tag !== 0x04) throw new Error("TST eContent not OCTET STRING");
+  if (encKids.length !== 2 || encKids[0].tag !== 0x06
+      || decodeOid(tstContentInfoDer, encKids[0].start, encKids[0].end) !== OID.idCtTstInfo
+      || wrapper.tag !== 0xa0) throw new Error("TST missing id-ct-TSTInfo eContent");
+  const [octet, ...extraOctets] = childrenOf(tstContentInfoDer, wrapper);
+  if (octet?.tag !== 0x04 || extraOctets.length) throw new Error("TST eContent not OCTET STRING");
   const tstInfoTlv = readTlv(tstContentInfoDer, octet.start);
-  if (tstInfoTlv.tag !== 0x30) throw new Error("TSTInfo not SEQUENCE");
+  if (tstInfoTlv.tag !== 0x30 || tstInfoTlv.end !== octet.end) throw new Error("TSTInfo not SEQUENCE");
   const tiKids = childrenOf(tstContentInfoDer, tstInfoTlv);
   if (tiKids.length < 5) throw new Error("TSTInfo too few fields");
-  if (tiKids[0].tag !== 0x02) throw new Error("TSTInfo.version not INTEGER");
+  if (tiKids[0].tag !== 0x02 || decodeInteger(tstContentInfoDer, tiKids[0].start, tiKids[0].end) !== 1n) {
+    throw new Error("TSTInfo.version must be 1");
+  }
   if (tiKids[1].tag !== 0x06) throw new Error("TSTInfo.policy not OID");
   if (tiKids[2].tag !== 0x30) throw new Error("TSTInfo.messageImprint not SEQUENCE");
   if (tiKids[3].tag !== 0x02) throw new Error("TSTInfo.serialNumber not INTEGER");
   if (tiKids[4].tag !== 0x18) throw new Error("TSTInfo.genTime not GeneralizedTime");
   const miKids = childrenOf(tstContentInfoDer, tiKids[2]);
-  if (miKids[0].tag !== 0x30) throw new Error("messageImprint.hashAlgorithm not SEQUENCE");
+  if (miKids.length !== 2 || miKids[0].tag !== 0x30) throw new Error("messageImprint.hashAlgorithm not SEQUENCE");
   if (miKids[1].tag !== 0x04) throw new Error("messageImprint.hashedMessage not OCTET STRING");
   const hashAlgKids = childrenOf(tstContentInfoDer, miKids[0]);
+  if (hashAlgKids[0]?.tag !== 0x06) throw new Error("messageImprint.hashAlgorithm missing OID");
   const imprintHashOid = decodeOid(tstContentInfoDer, hashAlgKids[0].start, hashAlgKids[0].end);
   const imprint = tstContentInfoDer.slice(miKids[1].start, miKids[1].end);
   const genTime = decodeTime(tstContentInfoDer, tiKids[4]);
-  return { imprint, imprintHashOid, genTime };
+  const policy = decodeOid(tstContentInfoDer, tiKids[1].start, tiKids[1].end);
+  const optionalTags = [0x30, 0x01, 0x02, 0xa0, 0xa1];
+  let lastField = -1;
+  let nonce = null;
+  for (const field of tiKids.slice(5)) {
+    const position = optionalTags.indexOf(field.tag);
+    if (position <= lastField) throw new Error("Invalid TSTInfo optional fields");
+    lastField = position;
+    if (field.tag === 0x02) {
+      const length = field.end - field.start;
+      if (length < 1 || length > 33 || (tstContentInfoDer[field.start] & 0x80)) throw new Error("Invalid TSTInfo nonce");
+      nonce = decodeInteger(tstContentInfoDer, field.start, field.end);
+    }
+  }
+  return { imprint, imprintHashOid, genTime, policy, nonce, eContent: tstContentInfoDer.subarray(octet.start, octet.end) };
 }
 
+export function assertTimestampRequestBinding(info, imprint, nonceBytes) {
+  if (!(imprint instanceof Uint8Array) || imprint.length !== 32) throw new Error("expectedImprint must be Uint8Array(32)");
+  if (!(nonceBytes instanceof Uint8Array) || !nonceBytes.length || nonceBytes.length > 32) {
+    throw new Error("nonceBytes required to bind the TST");
+  }
+  if (info.imprintHashOid !== OID.sha256) throw new Error("messageImprint hashAlgorithm must be SHA-256");
+  if (!bytesEq(info.imprint, imprint)) throw new Error("TST messageImprint does not match SHA-256(signature)");
+  if (info.nonce !== decodeInteger(nonceBytes, 0, nonceBytes.length)) throw new Error("TST nonce does not match the request nonce");
+}
+
+// Legacy diagnostic for existing tooling. It does not validate a proof and
+// must never contribute to a verification verdict.
 function findBitcoinAttestation(blob) {
   // Bound was strict `<` (issue #20 from /cr) — that missed a marker whose
   // last byte was the final byte of `blob`. Now `<=`.
@@ -3170,6 +3223,7 @@ async function evaluateEmbeddedOtsProof(otsBytes, byteRangeDigest, { signingTime
   for (let i = 0; i < OTS_MAGIC.length; i += 1) {
     if (otsBytes[i] !== OTS_MAGIC[i]) throw new Error(".ots magic mismatch");
   }
+  if (otsBytes[OTS_MAGIC.length] !== 1) throw new Error("Unsupported .ots version");
   if (otsBytes[OTS_MAGIC.length + 1] !== OTS_OP_SHA256) {
     throw new Error(".ots uses a non-SHA-256 file_hash_op");
   }
@@ -3178,64 +3232,49 @@ async function evaluateEmbeddedOtsProof(otsBytes, byteRangeDigest, { signingTime
   if (!bytesEq(otsMsg, byteRangeDigest)) {
     throw new Error(`.ots commits to a different digest than ${label} — content was modified after signing`);
   }
-  const anchoredHashHex = toHex(otsMsg);
   const embeddedBlob = otsBytes.slice(msgStart + 32);
-  let timestampBlob = embeddedBlob;
-  let upgradedFromCalendar = null;
-  // The Bitcoin attestation is only authoritative when its marker is present in
-  // the proof that the PDF actually embeds (committed at signing time). A marker
-  // found ONLY after replacing the embedded blob with bytes fetched live from a
-  // public calendar is NOT cryptographically bound here: findBitcoinAttestation
-  // is a marker SCAN, not an OTS-tree validation, so a malicious/compromised
-  // calendar could return arbitrary bytes carrying the BTC tag + a plausible
-  // height. Such an unvalidated calendar upgrade must NOT drive state="ok"
-  // (secu2.md finding) — it stays a non-confirming "waiting".
-  let btc = findBitcoinAttestation(timestampBlob);
-  const btcFromEmbedded = btc.found;
-  if (!btc.found && !skipCalendarUpgrade) {
-    const up = await tryUpgradeOtsTimestamp(timestampBlob, otsMsg, { fetchImpl, signal, timeoutMs });
+  let attestations = await replayBitcoinAttestations(embeddedBlob, otsMsg);
+  let liveUpgrade = false;
+  if (!attestations.length && !skipCalendarUpgrade && !signal?.aborted) {
+    const up = await tryUpgradeOtsTimestamp(embeddedBlob, otsMsg, { fetchImpl, signal, timeoutMs });
     if (up.upgraded) {
-      upgradedFromCalendar = up.calendarUrl;
-      timestampBlob = up.timestampBytes;
-      btc = findBitcoinAttestation(timestampBlob);
+      liveUpgrade = true;
+      try {
+        // The commitment was derived by replaying the embedded prefix from
+        // the document hash. The calendar response continues at that node.
+        attestations = await replayBitcoinAttestations(up.timestampBytes, hexToBytes(up.commitmentHex));
+      } catch {
+        // A malformed remote response does not damage the embedded proof.
+      }
     }
   }
 
-  // A marker that only appears in live-fetched calendar bytes is unvalidated:
-  // do not present it as a confirmed Bitcoin attestation.
-  if (btc.found && !btcFromEmbedded) {
-    return {
-      ok: false,
-      state: "waiting",
-      blockHash: null,
-      detail: `A public calendar${upgradedFromCalendar ? ` (${upgradedFromCalendar})` : ""} returned an upgrade carrying a Bitcoin attestation marker (block height ${btc.blockHeight}), but those bytes are fetched live and are NOT cryptographically bound to this document here — this page scans for the marker, it does not validate the full OpenTimestamps merkle path. Treating the proof as still calendar-only / pending. Run \`ots verify <file.ots>\` offline to confirm the Bitcoin anchor cryptographically.`,
-    };
-  }
-
-  if (btc.found) {
-    const blockHash = await fetchBlockHashSilently(btc.blockHeight);
-    const upgradeNote = "";
-    if (blockHash) {
-      return {
-        ok: true,
-        state: "ok",
-        blockHash,
-        detail: `OpenTimestamps Bitcoin attestation at block height ${btc.blockHeight}, block hash ${blockHash} (blockstream.info).${upgradeNote} This check confirms marker shape + that the block exists — for full merkle-path proof run \`ots verify <file.ots>\` offline.`,
-      };
-    }
+  if (attestations.length || liveUpgrade) {
+    let mismatch = false;
     if (BLOCKSTREAM_LOOKUP_ENABLED) {
+      for (const { blockHeight, digest } of attestations.slice(0, 4)) {
+        if (signal?.aborted) break;
+        const block = await fetchBitcoinBlock(blockHeight, { fetchImpl, signal, timeoutMs });
+        if (block && toHex(digest.slice().reverse()) === block.merkle_root) {
+          return {
+            ok: true, state: "ok", blockHash: block.id,
+            detail: `Replayed ${label} to the Merkle root of Bitcoin block ${blockHeight} (${block.id}), as reported by blockstream.info.`,
+          };
+        }
+        mismatch ||= !!block;
+      }
+    }
+    if (!liveUpgrade && mismatch) {
       return {
-        ok: false,
-        state: "info",
-        blockHash: null,
-        detail: `Bitcoin attestation marker at block height ${btc.blockHeight}, but blockstream.info returned no hash.${upgradeNote} Use \`ots verify\` offline for full validation.`,
+        ok: false, state: "fail", blockHash: null,
+        detail: "Embedded Bitcoin attestation does not match the reported Merkle root.",
       };
     }
     return {
-      ok: false,
-      state: "info",
-      blockHash: null,
-      detail: `Bitcoin attestation marker at block height ${btc.blockHeight}.${upgradeNote} Block-hash lookup is OFF — run \`ots verify\` offline for cryptographic proof.`,
+      ok: false, state: liveUpgrade ? "waiting" : "info", blockHash: null,
+      detail: liveUpgrade
+        ? "The live calendar response did not establish a matching Bitcoin Merkle root."
+        : "Bitcoin attestation present. A matching Bitcoin Merkle root could not be established here.",
     };
   }
 
@@ -3272,28 +3311,35 @@ function readVarUint(buf, offset) {
   throw new Error("varuint truncated");
 }
 
-// Bitcoin block-height → block hash resolution via blockstream.info. Called
-// whenever a Bitcoin attestation marker is present in the OTS proof. Block
-// heights are public — the height itself doesn't leak document content; the
-// Referer header IS suppressed via referrerPolicy:"no-referrer" so the page
-// URL doesn't leak either. Default ON because without the lookup, the OTS
-// tile can only ever go INFO ("marker found but unverified") which is worse
-// UX than the privacy cost of a single anonymized GET. Tests / paranoid
-// callers can flip via setBlockstreamLookupEnabled(false).
+// Resolve a height to the block and its Merkle root via Blockstream's Esplora
+// API. Only public heights and block IDs are sent, with the referrer omitted.
+// Without a Bitcoin data source, the browser cannot confirm the anchor.
 let BLOCKSTREAM_LOOKUP_ENABLED = true;
 function setBlockstreamLookupEnabled(v) { BLOCKSTREAM_LOOKUP_ENABLED = !!v; }
-async function fetchBlockHashSilently(height) {
-  if (!BLOCKSTREAM_LOOKUP_ENABLED) return null;
+async function fetchBitcoinBlock(height, { fetchImpl, signal, timeoutMs = 5_000 }) {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const opts = {
+    method: "GET",
+    referrerPolicy: "no-referrer",
+    redirect: "error",
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+  };
+  const doFetch = fetchImpl || fetch;
   try {
-    const res = await fetch(`https://blockstream.info/api/block-height/${height}`, {
-      method: "GET",
+    const res = await doFetch(`https://blockstream.info/api/block-height/${height}`, {
+      ...opts,
       headers: { accept: "text/plain" },
-      referrer: "",
-      referrerPolicy: "no-referrer",
     });
     if (!res.ok) return null;
-    const text = (await res.text()).trim();
-    return /^[0-9a-f]{64}$/.test(text) ? text : null;
+    const id = (await res.text()).trim();
+    if (!/^[0-9a-f]{64}$/.test(id)) return null;
+    const metadata = await doFetch(`https://blockstream.info/api/block/${id}`, {
+      ...opts, headers: { accept: "application/json" },
+    });
+    if (!metadata.ok) return null;
+    const block = await metadata.json();
+    return block?.id === id && block.height === height && /^[0-9a-f]{64}$/.test(block.merkle_root)
+      ? block : null;
   } catch {
     return null;
   }
@@ -3315,17 +3361,18 @@ export const FATAL_CHECK_NAMES = ["cms", "chain", "tst", "ots", "evidence", "pq"
 // aborts the whole block, which in a multi-signature PDF would suppress every
 // other signature's result too. Exported so test/verifier.test.mjs can pin
 // that contract.
-export function parseErrorResult(message) {
-  const notEval = "Not evaluated — CMS parse failed.";
+export function parseErrorResult(message, { review = false } = {}) {
+  const notEval = review ? "Not evaluated — unsupported CMS." : "Not evaluated — CMS parse failed.";
+  const state = review ? "info" : "fail";
   return {
-    summary: { signerName: "(parse error)", signerEmail: "", signingTime: "", signingTimeSource: "", byteRangeSha256: "", cmsProfile: "", sigAlg: "", caSubject: "" },
+    summary: { signerName: review ? "(unsupported CMS)" : "(parse error)", signerEmail: "", signingTime: "", signingTimeSource: "", byteRangeSha256: "", cmsProfile: "", sigAlg: "", caSubject: "" },
     checks: {
-      cms:      { ok: false, state: "fail", detail: "FAILED: " + message },
-      chain:    { ok: false, state: "fail", detail: notEval },
-      tst:      { ok: false, state: "fail", detail: notEval },
-      ots:      { ok: false, state: "fail", detail: notEval, blockHash: null },
-      evidence: { ok: false, state: "fail", detail: notEval },
-      pq:       { ok: false, state: "fail", detail: notEval },
+      cms:      { ok: false, state: review ? "warn" : "fail", detail: review ? message : "FAILED: " + message },
+      chain:    { ok: false, state, detail: notEval },
+      tst:      { ok: false, state, detail: notEval },
+      ots:      { ok: false, state, detail: notEval, blockHash: null },
+      evidence: { ok: false, state, detail: notEval },
+      pq:       { ok: false, state, detail: notEval },
     },
   };
 }
@@ -3428,7 +3475,7 @@ export function updateAatlTile(block, result) {
   }
   // Self-signed leaf — there's no third-party issuer for AATL to vouch for;
   // recipient must trust the cert fingerprint out of band.
-  if (chainState === "warn") {
+  if (chainState === "warn" && result.summary?.selfSignedCertificate !== false) {
     const isSeal = !!(result.summary && result.summary.platformSeal);
     body.innerHTML = `<h3>Adobe Reader AATL trust</h3>
       <p>${isSeal
@@ -3439,7 +3486,7 @@ export function updateAatlTile(block, result) {
       </div>`;
     return;
   }
-  // CA not embedded in the CMS (chain state = info) — we can't say anything
+  // CA not embedded in the CMS — we can't say anything
   // about AATL membership without the issuer cert.
   if (chainState === "info" || !caSubject || /^\(/.test(caSubject)) {
     body.innerHTML = `<h3>Adobe Reader AATL trust</h3>
@@ -3598,7 +3645,9 @@ function renderResultIntoBlock(block, result) {
       : `${result.summary.sigAlg} verified; messageDigest matches the ByteRange digest.`,
     fail: "Signature failed to verify — see details.",
     info: "Signature not evaluated.",
-    warn: "Signature verified with caveats — see details.",
+    warn: result.checks.cms.ok
+      ? "Signature verified with caveats — see details."
+      : "Signature verification incomplete — see details.",
   };
   const chainSummary = {
     ok:   `Leaf chains to "${result.summary.caSubject}"${result.summary.caArchived ? " (archived FreeSign CA — retired from signing, still trusted for verification)" : ""}; signature on TBSCertificate verifies; validity windows cover the signing time.`,
@@ -3608,7 +3657,7 @@ function renderResultIntoBlock(block, result) {
       ? (result.summary.caSubject && !/^\(/.test(result.summary.caSubject)
         ? `TSA certificate cryptographically verifies against "${result.summary.caSubject}", but that issuer is not a trust anchor this verifier holds.`
         : "TSA certificate chain is not anchored to a trust root this verifier holds.")
-      : "Self-signed leaf — identity claims in the cert are NOT third-party-attested.",
+      : "Certificate identity could not be established under this verifier's trust policy.",
   };
   const tstSummary = docTs ? {
     ok:   "RFC 3161 document timestamp verified; messageImprint matches the ByteRange digest.",
@@ -3622,10 +3671,10 @@ function renderResultIntoBlock(block, result) {
     warn: "RFC 3161 timestamp present with caveats — see details.",
   };
   const otsSummary = {
-    ok: `OpenTimestamps Bitcoin attestation confirmed (block ${result.checks.ots.blockHash || "resolved"}). The verifier queries public calendars when the PDF still embeds a calendar-only snapshot.`,
+    ok: `OpenTimestamps proof matches the reported Bitcoin Merkle root (block ${result.checks.ots.blockHash || "resolved"}).`,
     fail: "OpenTimestamps proof is present but broken — see details.",
-    waiting: "OpenTimestamps proof matches the document; public calendars were queried and Bitcoin confirmation is still pending (usually within about an hour of signing). Doesn't reduce signature validity.",
-    info: "OpenTimestamps anchor not evaluated as cryptographically green here (absent, marker-without-block-hash, or shape-only check). Doesn't reduce signature validity. Details below explain which case.",
+    waiting: "OpenTimestamps Bitcoin confirmation is pending. See details.",
+    info: "OpenTimestamps Bitcoin confirmation was not established here. See details.",
     warn: "OpenTimestamps anchor with caveats — see details.",
   };
   const evidenceSummary = {
@@ -3654,7 +3703,17 @@ function renderResultIntoBlock(block, result) {
   updateAatlTile(block, result);
 }
 
+let verifyFileGeneration = 0;
+let verifyFileAbort;
+
 async function handleFile(file) {
+  const generation = ++verifyFileGeneration;
+  verifyFileAbort?.abort();
+  verifyFileAbort = new AbortController();
+  const otsSignal = AbortSignal.any([verifyFileAbort.signal, AbortSignal.timeout(15_000)]);
+  document.dispatchEvent(new CustomEvent("freesign:verify-start"));
+  const isCurrent = () => generation === verifyFileGeneration;
+  while (els.results.firstChild) els.results.removeChild(els.results.firstChild);
   if (!file || typeof file !== "object" || typeof file.arrayBuffer !== "function") {
     setStatus("Drop one PDF file (folder/text-drag not supported).", "error");
     setPanelStatusInitial();
@@ -3667,10 +3726,9 @@ async function handleFile(file) {
   }
   setStatus(`Verifying ${file.name} (${formatBytes(file.size)}) — fully in this browser, no upload.`);
   setPanelStatus("Running CMS · X.509 · RFC 3161 · OpenTimestamps · evidence · post-quantum checks…", "CHECKING");
-  // Clear previous results.
-  while (els.results.firstChild) els.results.removeChild(els.results.firstChild);
   try {
     const buf = new Uint8Array(await file.arrayBuffer());
+    if (!isCurrent()) return;
     if (buf.length < 5 || buf[0] !== 0x25 || buf[1] !== 0x50 || buf[2] !== 0x44 || buf[3] !== 0x46) {
       throw new Error("File does not start with %PDF — not a PDF.");
     }
@@ -3686,29 +3744,26 @@ async function handleFile(file) {
     let anyFail = false;
     let allCoreOk = true;
     let anyCaveat = false; // a non-fatal warn (e.g. self-signed leaf) — green banner is withheld
+    let anyUncheckedCms = false;
     let anyIdentityCaveat = false; // a caveat on the certificate chain (self-asserted / not trust-anchored identity)
     let anyTsaUnanchored = false; // document timestamp whose TSA is not on a trust root this verifier holds
-    // Envelope ids pulled from embedded FreeSign evidence records — handed to
-    // verify-audit.js after the loop so it can fetch + re-verify the audit
-    // chain. All signers of one document share one envelope, so this collects
-    // at most one id in practice.
-    const auditEnvelopeIds = [];
+    const auditEvidence = [];
     for (let i = 0; i < sigs.length; i += 1) {
       const block = makeResultBlock(i, sigs.length);
       try {
-        const result = await verifySignature(sigs[i]);
+        const result = await verifySignature(sigs[i], { otsSignal });
+        if (!isCurrent()) return;
         renderResultIntoBlock(block, result);
-        // Audit handoff: use canonical_payload.envelope_id (covered by the
-        // evidence record's own ECDSA signature we just re-verified), never the
-        // cosmetic top-level evidence.envelope_id (outside that signature).
-        // Only hand off when the evidence check passed — i.e. a signedAttribute
-        // record whose own signature re-verified; an unsigned-only record is
-        // `warn` and never reaches here.
-        if (result.checks?.evidence?.state === "ok") {
-          const evEnvId = result.checks?.evidence?.data?.canonical_payload?.envelope_id;
-          if (typeof evEnvId === "string" && /^env_[a-f0-9]{32}$/.test(evEnvId) && !auditEnvelopeIds.includes(evEnvId)) {
-            auditEnvelopeIds.push(evEnvId);
-          }
+        // Only evidence carried by a verified CMS and our pinned FreeSign CA
+        // authenticates the final-attestation key. Evidence's own signature
+        // alone merely proves that somebody controls the embedded key.
+        if (result.checks.cms.state === "ok"
+            && result.checks.chain.freeSignTrustAnchored
+            && result.checks.evidence.state === "ok") {
+          const ev = result.checks.evidence.data;
+          const context = await auditEvidenceContext(ev.canonical_payload, ev.public_key_jwk);
+          if (!isCurrent()) return;
+          if (context) auditEvidence.push(context);
         }
         // Every load-bearing check counts, `pq` included: the post-quantum half
         // lives in the mutable /Contents gap, so stripping or swapping it leaves
@@ -3719,21 +3774,22 @@ async function handleFile(file) {
         const sigFail = FATAL_CHECK_NAMES.some((name) => result.checks[name]?.state === "fail");
         // "warn" (e.g. a self-signed leaf whose identity is self-asserted) is NOT
         // a green outcome — anyone can mint a self-signed cert claiming any name.
-        // Treat warn as a caveat that withholds the green "valid" banner, while
-        // not being an outright failure. Only ok/info count toward all-core-ok.
+        // A green result requires an explicitly trusted issuer.
         const sigCoreOk = result.checks.cms.state === "ok"
-          && (result.checks.chain.state === "ok" || result.checks.chain.state === "info");
-        const sigCaveat = FATAL_CHECK_NAMES.some((name) => result.checks[name]?.state === "warn");
+          && result.checks.chain.trustAnchored;
+        const sigCaveat = FATAL_CHECK_NAMES.some((name) => result.checks[name]?.state === "warn")
+          || !result.checks.chain.trustAnchored;
+        if (result.checks.cms.state === "warn" && !result.checks.cms.ok) anyUncheckedCms = true;
         if (sigFail) anyFail = true;
         if (sigCaveat) anyCaveat = true;
-        if (result.checks.chain.state === "warn") {
+        if (!result.checks.chain.trustAnchored) {
           if (result.summary?.tsaUnanchored) anyTsaUnanchored = true;
           else anyIdentityCaveat = true;
         }
         if (!sigCoreOk) allCoreOk = false;
         // Surface earlier-revision tampering vs cert-expiry separately:
         // tampering breaks documents, expiry is normal long-lived aging.
-        if (i < sigs.length - 1) {
+        if (sigs[i].historicalRevision) {
           const earlier = classifyEarlierRevision(result);
           if (!priorBroken && earlier && earlier.kind === "tampered") {
             priorBroken = { index: i + 1, total: sigs.length, detail: earlier.detail };
@@ -3742,6 +3798,7 @@ async function handleFile(file) {
           }
         }
       } catch (e) {
+        if (!isCurrent()) return;
         // Per-sig hard failure (parse error etc.) — render the block with
         // all tiles as fail and continue to the next sig. parseErrorResult
         // carries every check key the renderer reads, so one bad signature
@@ -3749,7 +3806,7 @@ async function handleFile(file) {
         renderResultIntoBlock(block, parseErrorResult(e.message));
         anyFail = true;
         allCoreOk = false;
-        if (i < sigs.length - 1 && !priorBroken) {
+        if (sigs[i].historicalRevision && !priorBroken) {
           priorBroken = { index: i + 1, total: sigs.length, detail: e.message };
         }
       }
@@ -3761,6 +3818,9 @@ async function handleFile(file) {
     } else if (anyFail) {
       setStatus("Verification complete — one or more checks did not pass. Expand each tile for details.", "error");
       setPanelStatus("One or more checks did not pass", "REVIEW");
+    } else if (anyUncheckedCms) {
+      setStatus("Verification incomplete — at least one signature uses a CMS format this verifier does not support.", "warn");
+      setPanelStatus("Unsupported CMS format — expand tiles for detail", "REVIEW");
     } else if (anyCaveat) {
       // Cryptographically intact, but carrying a caveat. NOT a green banner.
       // An identity caveat (chain `warn`, e.g. a self-signed leaf / platform
@@ -3770,7 +3830,7 @@ async function handleFile(file) {
       // generic "review the yellow tiles" wording.
       const intact = sigs.length === 1 ? "the signature is cryptographically intact" : `all ${sigs.length} signatures are cryptographically intact`;
       if (anyIdentityCaveat) {
-        setStatus(`Verification complete — ${intact}, but at least one uses a self-signed certificate whose identity is NOT third-party-attested. Expand the certificate-chain tile and confirm the signer identity out of band before trusting it. Other yellow tiles, if any, carry further caveats.`, "warn");
+        setStatus(`Verification complete — ${intact}, but signer identity could not be established for at least one signature. Expand the certificate-chain tile and confirm signer identity separately.`, "warn");
         setPanelStatus("Cryptographically intact — review identity (self-asserted / not trust-anchored)", "REVIEW");
       } else if (anyTsaUnanchored) {
         setStatus(`Verification complete — ${intact}, but the document timestamp's TSA is not trust-anchored. The token is cryptographically valid; this verifier holds no AATL/EUTL store, so trusting that TSA is a policy decision. Expand the certificate-chain tile.`, "warn");
@@ -3781,19 +3841,19 @@ async function handleFile(file) {
       }
     } else if (allCoreOk) {
       const expiredNote = priorExpired ? ` Note: signature ${priorExpired.index} of ${priorExpired.total}'s cert expired post-signing (legitimate aging, not tampering).` : "";
-      setStatus(`Verification complete — ${sigs.length === 1 ? "signature is valid" : `all ${sigs.length} signatures verify`}.${expiredNote}`, "ok");
+      setStatus(`Verification complete — ${sigs.length === 1 ? "signature is valid" : `all ${sigs.length} signatures verify over their own signed revisions`}.${expiredNote}`, "ok");
       setPanelStatus("CMS · X.509 · RFC 3161 · OpenTimestamps · evidence · post-quantum — core checks passed", "PASS", true);
     } else {
       setStatus("Verification complete — see per-signature details.", "info");
       setPanelStatus("Verification finished — see per-signature details", "REVIEW");
     }
-    // Hand off any envelope ids to verify-audit.js (loaded only on /verify) so
-    // it can fetch + re-verify the server-side audit chain. The event is inert
-    // when no listener is registered.
+    const finalPdfSha256 = auditEvidence.length ? toHex(await sha256(buf)) : undefined;
+    if (!isCurrent()) return;
     document.dispatchEvent(new CustomEvent("freesign:verify-complete", {
-      detail: { envelopeIds: auditEnvelopeIds },
+      detail: { auditEvidence, finalPdfSha256 },
     }));
   } catch (e) {
+    if (!isCurrent()) return;
     setStatus("Could not verify: " + e.message, "error");
     setPanelStatus("Could not verify this file", "ERROR");
   }

@@ -49,12 +49,21 @@ async function idbGet(envelopeId) {
   });
 }
 
-async function idbPut(envelopeId, value) {
+async function idbChooseSessionKey(envelopeId, candidate) {
   const db = await openDb();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_NAME, "readwrite");
-    tx.objectStore(STORE_NAME).put(value, envelopeId);
-    tx.oncomplete = () => resolve();
+    const store = tx.objectStore(STORE_NAME);
+    const req = store.get(envelopeId);
+    let selected;
+    // Key generation happens before this transaction. Recheck under the
+    // write lock so a second tab cannot overwrite the key another tab bound.
+    req.onsuccess = () => {
+      const current = req.result;
+      selected = current?.privateKey && current?.publicKeyJwk ? current : candidate;
+      if (selected === candidate) store.put(candidate, envelopeId);
+    };
+    tx.oncomplete = () => resolve(selected);
     tx.onerror = () => reject(tx.error);
     tx.onabort = () => reject(tx.error || new Error("indexeddb_aborted"));
   });
@@ -81,12 +90,12 @@ export async function getOrCreateSessionKey(envelopeId) {
   // and the canonicalSessionPubkeyJson() helper on the server only commits
   // {crv, kty, x, y} to the pubkey hash anyway.
   const slimJwk = { crv: publicKeyJwk.crv, kty: publicKeyJwk.kty, x: publicKeyJwk.x, y: publicKeyJwk.y };
-  await idbPut(envelopeId, {
+  const selected = await idbChooseSessionKey(envelopeId, {
     privateKey: keyPair.privateKey,
     publicKeyJwk: slimJwk,
     createdAt: new Date().toISOString(),
   });
-  return { publicKeyJwk: slimJwk, privateKey: keyPair.privateKey };
+  return { publicKeyJwk: selected.publicKeyJwk, privateKey: selected.privateKey };
 }
 
 /**

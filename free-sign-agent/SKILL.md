@@ -158,7 +158,7 @@ piece.
 | **CMS signature** (PKCS#7, RFC 5652) | The signed byte range hashes to exactly what the signer's key signed — content unmodified since signing. |
 | **Certificate chain** | The per-signer X.509 leaf certificate chains to the FreeSign signing CA; Subject CN = typed name, SAN = OTP-verified e-mail. |
 | **RFC 3161 timestamp** | An independent timestamp authority attests *when* the signature was made (PAdES-B-T signature-time-stamp). A PDF document timestamp (`eContentType` id-ct-TSTInfo) is verified separately: CMS signer digest over the encapsulated TSTInfo, `messageImprint` over the ByteRange. Profile `document timestamp`, or `PAdES-B-LTA document timestamp` when it covers an earlier signature. The TSA chain is cryptographically checked and, with no AATL/EUTL store, reported as not trust-anchored rather than a green attestation. |
-| **OpenTimestamps proofs** | Timestamps anchored into the Bitcoin blockchain — datable even if FreeSign and DigiCert vanish. A seal carries **two**, both reported under this one verdict: one over the signed document (`…65834.1.1`), committing to the signature's **ByteRange SHA-256** (`result.summary.byteRangeSha256`), **not** `SHA-256(signed.pdf)`; and one over the CMS SignedAttributes (`…65834.1.5`, surfaced as `checks.ots.signedAttrs`), which is what dates the post-quantum key commitment. |
+| **OpenTimestamps proofs** | Timestamps anchored into the Bitcoin blockchain — datable even if FreeSign and the timestamp authority vanish. A seal carries **two**, both reported under this one verdict: one over the signed document (`…65834.1.1`), committing to the signature's **ByteRange SHA-256** (`result.summary.byteRangeSha256`), **not** `SHA-256(signed.pdf)`; and one over the CMS SignedAttributes (`…65834.1.5`, surfaced as `checks.ots.signedAttrs`), which is what dates the post-quantum key commitment. |
 | **Embedded evidence record** | Consent text, identity method (OTP or passkey), canonical signed payload, and request fingerprint, embedded as a CMS **signed** attribute `1.3.6.1.4.1.65834.1.2` (FreeSign's PEN) — editing it invalidates the CMS signature, and a record found only in the *unsigned* set (pre-2026-06 seals, or appended by anyone) is ignored and reported as a non-fatal `warn` caveat — never trusted. |
 | **Post-quantum co-signature** | A second signature over the same SignedAttributes, made with ML-DSA (FIPS 204) and verified with `@noble/post-quantum`. Present only on seals made with the post-quantum option on. Its public key is committed to *inside* the signed attributes (`…65834.1.3`), so today's classical signature is what binds that key to the signer; the signature itself rides as unsignedAttribute `…65834.1.4`. |
 | **Audit hash chain** | `verifyAuditChain` replays the per-document event log; every event is hash-chained to the previous one, and the optional attested head catches a re-forged-but-consistent chain. |
@@ -287,15 +287,18 @@ For a third-party site that embeds FreeSign in an iframe (not the agent MCP path
 1. Obtain access to the PDF locally from the user or local filesystem.
 2. Compute `document_sha256` locally.
 3. Create an envelope. For an agent, prefer MCP so the browser can bind its
-   own session key when the human opens the signing URL:
+   own session key when the human opens the returned link. Capture it
+   privately, with shell tracing disabled.
 
 ```sh
-curl -sS https://free-sign.com/mcp \
+signing_url=$(curl -fsS https://free-sign.com/mcp \
   -H 'content-type: application/json' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"create_signing_envelope","arguments":{"document_sha256":"<hash>"}}}'
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"create_signing_envelope","arguments":{"document_sha256":"<hash>"}}}' \
+  | jq -er '.result.structuredContent.signing_url')
 ```
 
-4. Open the signing URL or `https://free-sign.com/?envelope=<id>&hash=<hash>`.
+4. Open the complete returned `signing_url`, including its private `#bind`
+   fragment. Keep the link out of logs, traces and screenshots.
 5. In the browser, select the local PDF. The app recomputes the hash.
 6. Enter email and request OTP.
 7. Verify OTP, then complete name and consent.
@@ -304,10 +307,15 @@ curl -sS https://free-sign.com/mcp \
 
 ## Playwright Pattern
 
-Use stable selectors:
+Use stable selectors and pass the complete `signing_url` from MCP as
+`signingUrl`. Disable tracing and redact the URL from any navigation errors.
 
 ```js
-await page.goto(`https://free-sign.com/?envelope=${envelopeId}&hash=${hash}`);
+try {
+  await page.goto(signingUrl);
+} catch {
+  throw new Error("Could not open the private signing link.");
+}
 await page.setInputFiles('[data-testid="pdf-file-input"]', pdfPath);
 await page.fill('[data-testid="email-input"]', email);
 await page.fill('[data-testid="signer-name-input"]', signerName);
@@ -332,11 +340,13 @@ The browser ceremony generates the signing key and signature locally.
 Before issuing any protected REST call, the automation MUST:
 
 1. Generate its own non-extractable ECDSA P-256 keypair (one per envelope).
-2. Post the public-key JWK to `POST /api/envelopes` under
-   `session_pubkey_jwk` (or, for an envelope that was created earlier via the
-   MCP `create_signing_envelope` tool with no session pubkey, POST it to
-   `POST /api/envelopes/{id}/session-bind` — write-once, 409
-   `session_already_bound` if another browser bound first).
+2. Send the public JWK as `session_pubkey_jwk` when creating an envelope with
+   `POST /api/envelopes`. To take over an MCP draft, send
+   `{ session_pubkey_jwk, session_bind_token }` to
+   `POST /api/envelopes/{id}/session-bind`. Take the token from the returned
+   `signing_url` fragment's `bind` parameter. Persist the key before binding
+   so a lost response can be retried with the same key and token. A different
+   key receives 409 `session_already_bound` after binding.
 3. For every subsequent protected call (`/otp`, `/otp/verify`, `/sign`,
    `/seal`, `/platform-seal`, `/finalize`, and the browser-only WebAuthn
    endpoints) generate a **fresh** nonce per request (NEVER reuse one
@@ -431,7 +441,7 @@ browser session — refresh without ?envelope=… to start a new ceremony."
   ByteRange hash). Idempotent: same `byterange_sha256` returns the cached
   CMS (and the previously-issued leaf cert). The response carries
   `seal_profile = "PAdES-B-T"` when an RFC 3161 timestamp was attached
-  (DigiCert by default) and `"PAdES-B-B"` when no TSA is configured.
+  (Sectigo by default) and `"PAdES-B-B"` when no TSA is configured.
   On free-sign.com every seal additionally carries an ML-DSA (FIPS 204)
   post-quantum co-signature, reported as
   `pq_signature: {variant, pubkey_sha256, signature_sha256}` (null on a
@@ -514,7 +524,7 @@ head again and re-sign. The attested head freezes the audit chain in signed
 evidence (security audit G-01). A validated attempt is replayed by the
 finalize_retry cron if the envelope update did not commit. A receipt read
 does not replay it. The server never invents the PDF hash.
-- `GET /api/verify?document_sha256=<hash>`: find matching receipts.
+- `GET /api/verify?document_sha256=<hash>&envelope_id=<id>`: check the hash for a known envelope.
 - `GET /api/receipts/{id}`: fetch evidence — `{envelope, receipts, ots_anchors}`.
   The envelope object includes `final_pdf_sha256`, `final_signature_base64url`,
   and `final_payload_json` once `/finalize` has run. `ots_anchors` is the
@@ -538,7 +548,7 @@ does not replay it. The server never invents the PDF hash.
 Endpoint: `https://free-sign.com/mcp`
 
 - `create_signing_envelope({ document_sha256 })`
-- `verify_document_hash({ document_sha256 })`
+- `verify_document_hash({ document_sha256, envelope_id })`
 - `get_receipt({ envelope_id })` — also returns the `ots_anchors` array.
 - `get_ots_proof({ envelope_id, anchor_id })` — returns the base64 `.ots`
   proof for a specific anchor. Run through `ots verify` to validate
@@ -619,9 +629,9 @@ For a PDF you can pair with the hosted receipt:
    independent timestamp proof. Get `anchor` from `ots_anchors[]` in
    `GET /api/receipts/{envelope_id}`, or from the embedded CMS OTS
    attribute when present.
-3. Call `GET /api/verify?document_sha256=<hash>` or MCP
-   `verify_document_hash` to find matching envelopes.
-4. Fetch receipts for matching envelopes (also returns updated
+3. Use the envelope ID from the trusted evidence or signing link to compare
+   the original document hash with `GET /api/verify` or MCP `verify_document_hash`.
+4. Fetch receipts for the matching envelope (also returns updated
    `ots_anchors` with BTC confirmation if it has landed).
 5. Validate `envelope.final_signature_base64url` from
    `GET /api/receipts/{envelope_id}` against the embedded `public_key_jwk`
@@ -638,7 +648,7 @@ For a non-technical recipient who just got a FreeSign-signed PDF:
   PDF into the dropzone. The page runs entirely in their browser
   (same privacy invariant as `/sign` — the file never leaves their
   machine) and reports six cryptographic checks: CMS signature, leaf
-  cert chain back to the FreeSign CA, RFC 3161 timestamp from DigiCert,
+  cert chain back to the FreeSign CA, RFC 3161 timestamp,
   the OpenTimestamps Bitcoin anchors (both kinds under one verdict), the
   embedded evidence record, and the ML-DSA post-quantum co-signature. A
   seventh tile is the Adobe AATL trust status — yellow by default. The
@@ -676,7 +686,7 @@ describe FreeSign as AATL-trusted or QES. For repeat recipients who want Adobe
 Reader/Acrobat to trust the FreeSign CA on their own device, point them to
 `https://free-sign.com/guides/trust-freesign-in-adobe` (a local Adobe trust
 setting, not global Adobe Approved Trust List membership). By default the
-signature is PAdES-B-T: an RFC 3161 timestamp from DigiCert (AATL-trusted) is
+signature is PAdES-B-T: an RFC 3161 timestamp from Sectigo is
 embedded in the SignerInfo's `signatureTimeStampToken` unsigned attribute,
 anchoring the signing time to a trusted external clock independent of the
 Worker. FreeSign is designed to evolve toward eIDAS advanced-signature evidence

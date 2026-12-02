@@ -24,13 +24,23 @@ if (!path) {
 }
 
 if (process.env.FREESIGN_TRUSTED_CAS_URL) {
-  const res = await fetch(process.env.FREESIGN_TRUSTED_CAS_URL, { signal: AbortSignal.timeout(10_000) });
+  const url = new URL(process.env.FREESIGN_TRUSTED_CAS_URL);
+  if (url.protocol !== "https:" || url.username || url.password) {
+    console.error("The trusted CA list must use HTTPS without credentials.");
+    process.exit(2);
+  }
+  const res = await fetch(url, { signal: AbortSignal.timeout(10_000), redirect: "error" });
   if (!res.ok) {
     console.error(`Could not load trusted CA list: HTTP ${res.status}`);
     process.exit(2);
   }
   const { cas = [] } = await res.json();
-  setTrustedFreeSignCas(new Map(cas.map((ca) => [String(ca.sha256).toLowerCase(), ca.status === "archived" ? "archived" : "current"])));
+  const pins = new Map(cas.map((ca) => [String(ca.sha256).toLowerCase(), ca.status === "archived" ? "archived" : "current"]));
+  if (!pins.size || [...pins.keys()].some((pin) => !/^[0-9a-f]{64}$/.test(pin))) {
+    console.error("The trusted CA list contains no usable fingerprints.");
+    process.exit(2);
+  }
+  setTrustedFreeSignCas(pins);
 }
 
 const bytes = new Uint8Array(readFileSync(path));
@@ -90,10 +100,11 @@ const mark = (c) =>
 
 let allIntegrityOk = true; // no signature has a FATAL state in any of the 6 checks
 let anyCaveat = false;     // some non-fatal warn surfaced (trust caveat)
+const otsSignal = AbortSignal.timeout(15_000);
 for (let i = 0; i < sigs.length; i += 1) {
   let r;
   try {
-    r = await verifySignature(sigs[i]);
+    r = await verifySignature(sigs[i], { otsSignal });
   } catch (e) {
     // A throw here (malformed CMS, oversized ByteRange, …) is itself an
     // integrity failure for this signature — record it and keep going.
@@ -111,6 +122,7 @@ for (let i = 0; i < sigs.length; i += 1) {
   if (c.pq) console.log(`  Post-quantum (ML-DSA)${mark(c.pq)}`);
   console.log(`  Signing time         ${r.summary.signingTime}`);
   console.log(`  Profile              ${r.summary.cmsProfile}`);
+  console.log(`  Signed coverage      ${r.summary.signedCoverage}`);
   console.log(`  CA subject           ${r.summary.caSubject}${r.summary.caArchived ? " (archived FreeSign CA)" : ""}`);
   for (const [name, chk] of Object.entries(c)) {
     if (chk.state !== "ok" && chk.detail) console.log(`    ${name}: ${chk.detail}`);
@@ -120,7 +132,7 @@ for (let i = 0; i < sigs.length; i += 1) {
   // the verdict — matching the hosted verifier's REVIEW condition. "warn" stays
   // a non-fatal caveat.
   if (FATAL_CHECKS.some((name) => c[name] && FATAL(c[name].state))) allIntegrityOk = false;
-  if (FATAL_CHECKS.some((name) => c[name] && c[name].state === "warn")) anyCaveat = true;
+  if (!c.chain.trustAnchored || FATAL_CHECKS.some((name) => c[name] && c[name].state === "warn")) anyCaveat = true;
 }
 
 // Note: a clean integrity verdict is independent of Adobe AATL trust-list
@@ -130,7 +142,8 @@ if (!allIntegrityOk) {
   process.exit(1);
 }
 if (anyCaveat) {
-  console.log("PASS (with trust caveat): every load-bearing check (CMS, certificate chain, timestamp, OpenTimestamps, evidence) is intact, but at least one carries a ⚠ warn — e.g. a self-signed / platform-seal cert that is not anchored to a public trust root (confirm the cert fingerprint out of band), or a legacy evidence record outside the signed attributes (ignored).");
+  console.log("REVIEW: no integrity check failed, but issuer trust is incomplete or at least one check requires review.");
+  process.exitCode = 2;
 } else {
-  console.log("PASS: every signature passes all load-bearing checks (CMS, certificate chain, timestamp, OpenTimestamps, evidence).");
+  console.log("PASS: every signature verifies over its own signed revision and has an explicitly trusted issuer.");
 }

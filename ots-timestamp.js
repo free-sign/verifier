@@ -13,6 +13,8 @@ const BTC_ATTESTATION_TAG = new Uint8Array([0x05, 0x88, 0x96, 0x0d, 0x73, 0xd7, 
 const OP_SHA256 = 0x08;
 const OP_APPEND = 0xf0;
 const OP_PREPEND = 0xf1;
+const MAX_TREE_BYTES = 64 * 1024;
+const MAX_TREE_OPS = 4096;
 
 /** Per-calendar GET budget (browser verify + Node tools). */
 export const OTS_CALENDAR_FETCH_TIMEOUT_MS = 15_000;
@@ -41,7 +43,7 @@ export function isAllowedCalendarUrl(calendarUrl) {
   } catch {
     return false;
   }
-  if (parsed.protocol !== "https:") return false;
+  if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.port || parsed.search || parsed.hash) return false;
   const host = parsed.hostname.toLowerCase();
   if (ALLOWED_OTS_CALENDAR_HOSTS.has(host)) return true;
   return ALLOWED_OTS_CALENDAR_HOST_SUFFIXES.some(
@@ -56,10 +58,10 @@ function readVarUint(buf, offset) {
   while (i < buf.length) {
     const byte = buf[i];
     i += 1;
-    result |= (byte & 0x7f) << shift;
+    result += (byte & 0x7f) * 2 ** shift;
     if (!(byte & 0x80)) return { value: result, offset: i };
     shift += 7;
-    if (shift > 35) throw new Error("OTS varuint too long");
+    if (shift > 28) throw new Error("OTS varuint too long");
   }
   throw new Error("OTS varuint truncated");
 }
@@ -127,18 +129,24 @@ function parseAttestationAfterStreamTag(buf, offset) {
     return { type: "pending", uri: parsePendingUri(payload), nextOffset: next };
   }
   if (bytesEqTag(buf, attTagOff, BTC_ATTESTATION_TAG)) {
-    return { type: "bitcoin", nextOffset: next };
+    const height = readVarUint(payload, 0);
+    if (height.offset !== payload.length || height.value < 1 || height.value >= 1e9) {
+      throw new Error("Invalid OTS Bitcoin block height");
+    }
+    return { type: "bitcoin", blockHeight: height.value, nextOffset: next };
   }
   return { type: "unknown", nextOffset: next };
 }
 
-async function deserializeTimestampAsync(buf, offset, initialMsg, recursionLimit = 64) {
+async function deserializeTimestampAsync(buf, offset, initialMsg, recursionLimit = 256, budget = { remaining: MAX_TREE_OPS }) {
   if (!(initialMsg instanceof Uint8Array)) throw new Error("initialMsg must be Uint8Array");
+  if (buf.length > MAX_TREE_BYTES || initialMsg.length > 4096) throw new Error("OTS timestamp size limit");
   if (recursionLimit <= 0) throw new Error("OTS timestamp recursion limit");
   const cursor = { pos: offset };
   const stamp = { msg: initialMsg, attestations: [], children: [] };
 
   async function doTagOrAttestation(tag) {
+    if (--budget.remaining < 0) throw new Error("OTS timestamp operation limit");
     if (tag === 0x00) {
       const att = parseAttestationAfterStreamTag(buf, cursor.pos);
       cursor.pos = att.nextOffset;
@@ -157,7 +165,7 @@ async function deserializeTimestampAsync(buf, offset, initialMsg, recursionLimit
     } else {
       resultMsg = await applyUnaryOp(tag, stamp.msg);
     }
-    const child = await deserializeTimestampAsync(buf, cursor.pos, resultMsg, recursionLimit - 1);
+    const child = await deserializeTimestampAsync(buf, cursor.pos, resultMsg, recursionLimit - 1, budget);
     cursor.pos = child.offset;
     stamp.children.push(child.stamp);
   }
@@ -197,11 +205,28 @@ function collectPendingTargets(stamp, out) {
  */
 export { deserializeTimestampAsync };
 
+export async function replayBitcoinAttestations(timestampBytes, msgBytes) {
+  const { stamp, offset } = await deserializeTimestampAsync(timestampBytes, 0, msgBytes);
+  if (offset !== timestampBytes.length) throw new Error("Extra OTS timestamp bytes");
+  const attestations = [];
+  function collect(node) {
+    for (const att of node.attestations) {
+      if (att.type === "bitcoin" && node.msg.length === 32) {
+        attestations.push({ blockHeight: att.blockHeight, digest: node.msg });
+      }
+    }
+    for (const child of node.children) collect(child);
+  }
+  collect(stamp);
+  return attestations;
+}
+
 export async function listPendingUpgradeTargets(timestampBytes, msgBytes) {
   if (!(timestampBytes instanceof Uint8Array) || timestampBytes.length === 0) return [];
   if (!(msgBytes instanceof Uint8Array) || msgBytes.length !== 32) return [];
   try {
-    const { stamp } = await deserializeTimestampAsync(timestampBytes, 0, msgBytes);
+    const { stamp, offset } = await deserializeTimestampAsync(timestampBytes, 0, msgBytes);
+    if (offset !== timestampBytes.length) return [];
     const targets = [];
     collectPendingTargets(stamp, targets);
     return targets;
@@ -243,30 +268,56 @@ export async function fetchCalendarUpgradeByCommitment(calendarUrl, commitmentHe
       accept: "application/vnd.opentimestamps.v1",
     },
     signal: calendarFetchSignal(signal, timeoutMs),
+    redirect: "manual",
     referrer: "",
     referrerPolicy: "no-referrer",
   });
+  if (res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400)) {
+    throw new Error("OTS calendar redirect rejected");
+  }
   if (res.status === 404) return { upgraded: false, reason: "not_yet" };
   if (!res.ok) {
     const text = await res.text().catch(() => "");
     throw new Error(`OTS calendar upgrade HTTP ${res.status}: ${text.slice(0, 120)}`);
   }
-  const buf = new Uint8Array(await res.arrayBuffer());
-  if (buf.length < 8) throw new Error("OTS calendar empty upgrade response");
+  const buf = await readUpgradeBody(res);
+  if (buf.length < 8 || buf.length > MAX_TREE_BYTES) throw new Error("OTS calendar invalid upgrade response size");
   return { upgraded: true, timestampBytes: buf, calendarUrl: base };
+}
+
+async function readUpgradeBody(response) {
+  if (!response.body?.getReader) return new Uint8Array(await response.arrayBuffer());
+  const reader = response.body.getReader();
+  const bytes = new Uint8Array(MAX_TREE_BYTES);
+  let length = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return bytes.subarray(0, length);
+      if (length + value.length > bytes.length) {
+        await reader.cancel();
+        throw new Error("OTS calendar invalid upgrade response size");
+      }
+      bytes.set(value, length);
+      length += value.length;
+    }
+  } finally {
+    reader.releaseLock();
+  }
 }
 
 export async function upgradeTimestampFromTree(timestampBytes, msgBytes, { fetchImpl, signal, timeoutMs } = {}) {
   const targets = await listPendingUpgradeTargets(timestampBytes, msgBytes);
   const attempts = [];
-  for (const t of targets) {
+  for (const t of targets.slice(0, 4)) {
+    if (signal?.aborted) break;
     try {
       const r = await fetchCalendarUpgradeByCommitment(t.calendarUrl, t.commitmentHex, {
         fetchImpl,
         signal,
         timeoutMs,
       });
-      if (r.upgraded) return { upgraded: true, timestampBytes: r.timestampBytes, calendarUrl: r.calendarUrl, targets };
+      if (r.upgraded) return { ...r, commitmentHex: t.commitmentHex, targets };
       attempts.push(`${t.calendarUrl}: ${r.reason}`);
     } catch (e) {
       attempts.push(`${t.calendarUrl}: ${e.message}`);
