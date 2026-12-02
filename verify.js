@@ -1534,6 +1534,12 @@ const MAX_BYTE_RANGE_CANDIDATES = 4096;
 const MAX_VERIFICATION_BYTES = 512 * 1024 * 1024;
 const MAX_CMS_HEX_CHARS = 2 * 1024 * 1024;
 
+// Resource-limit refusals carry code "too_complex" so callers never mistake
+// them for an unsigned file.
+function tooComplex(message) {
+  return Object.assign(new Error(message), { code: "too_complex" });
+}
+
 function extractSignatures(pdfBytes) {
   if (pdfBytes.length > MAX_PDF_BYTES) {
     throw new Error(`PDF too large (${pdfBytes.length} bytes; cap ${MAX_PDF_BYTES})`);
@@ -1553,7 +1559,7 @@ function extractSignatures(pdfBytes) {
   let verificationBytes = 0;
   let m;
   while ((m = brRe.exec(text)) !== null) {
-    if (++candidates > MAX_BYTE_RANGE_CANDIDATES) throw new Error("Too many PDF ByteRange candidates");
+    if (++candidates > MAX_BYTE_RANGE_CANDIDATES) throw tooComplex("Too many PDF ByteRange candidates");
     const a0 = parseInt(m[1], 10);
     const len1 = parseInt(m[2], 10);
     const off2 = parseInt(m[3], 10);
@@ -1574,7 +1580,7 @@ function extractSignatures(pdfBytes) {
     const span = findContentsSpan(text, m.index, a0 + len1, off2 - 1);
     if (!span) continue;
     if (span.ltIdx !== a0 + len1 || span.gtIdx + 1 !== off2) continue;
-    if (span.hexEnd - span.hexStart > MAX_CMS_HEX_CHARS) throw new Error("PDF signature CMS size limit");
+    if (span.hexEnd - span.hexStart > MAX_CMS_HEX_CHARS) throw tooComplex("PDF signature CMS size limit");
     let cmsDer;
     try {
       cmsDer = trimTrailingZeros(hexToBytes(text.slice(span.hexStart, span.hexEnd)));
@@ -1583,7 +1589,7 @@ function extractSignatures(pdfBytes) {
     }
     verificationBytes += len1 + len2;
     if (found.length >= MAX_SIGNATURES || verificationBytes > MAX_VERIFICATION_BYTES) {
-      throw new Error("PDF cumulative signature verification limit");
+      throw tooComplex("PDF cumulative signature verification limit");
     }
     const located = locateSignatureDictionary(text, m.index, span.hexStart);
     const sigDictText = located.text;
@@ -3049,7 +3055,10 @@ async function verifySignature(sig, { skipOtsCalendarUpgrade = false, otsSignal 
       ...(tsaUnanchored ? { tsaUnanchored: true } : {}),
     },
     checks: {
-      cms:   { ok: cmsOk && !sig.hasUnsignedAppend, state: cmsState, detail: cmsDetail },
+      // `intact`: the signed revision's own CMS verified, even when the
+      // verdict fails because unsigned bytes follow it (summarizeVerification
+      // reports that as modified_after_signing rather than a forgery).
+      cms:   { ok: cmsOk && !sig.hasUnsignedAppend, intact: cmsOk, state: cmsState, detail: cmsDetail },
       chain: { ok: chainOk, state: chainState, detail: chainDetail,
         trustAnchored: chainOk && (documentTsaTrusted || freeSignCaPinned), freeSignTrustAnchored: chainOk && freeSignCaPinned },
       tst:   { ok: tstOk,   state: tstState,   detail: tstDetail },
@@ -3383,6 +3392,7 @@ export function parseErrorResult(message, { review = false } = {}) {
 // is also exported so the UI checkbox + future test harnesses can flip the
 // opt-in (issue: prior regression — flag was defined but unreachable).
 export {
+  MAX_PDF_BYTES,
   extractSignatures, verifySignature, parseCms, parseCertificate,
   OID, DIGEST_INFO, SIGALG_INFO, CURVE_INFO,
   setBlockstreamLookupEnabled,
@@ -3407,6 +3417,156 @@ export {
   // Platform Seal cert identity, never to "is self-signed" alone.
   looksLikePlatformSeal,
 };
+
+// -----------------------------------------------------------------------------
+// Whole-file verification + verdict. The /verify page and the home page's
+// Verify tab both call these, so the two can never disagree on a verdict.
+// -----------------------------------------------------------------------------
+
+// Runs every signature in `bytes` through verifySignature, in document order.
+// outcomes[i] = { index, total, result } or { index, total, error }, plus the
+// signature's revision facts (byteRangeEnd, historicalRevision,
+// hasUnsignedAppend) that summarizeVerification needs. Throws an Error with a
+// human message and a stable `code` ("not_pdf" | "no_signatures") when the
+// file is not a PDF or carries no signature, "too_complex" when it exceeds the
+// verifier's resource limits; other extraction errors may be codeless.
+// Only "no_signatures" means unsigned. `signal` (optional AbortSignal) stops
+// the run between signatures — it rejects with the signal's reason; otsSignal
+// still bounds only the OTS calendar calls.
+export async function verifyPdfBytes(bytes, { otsSignal, signal, onSignature } = {}) {
+  if (!(bytes instanceof Uint8Array) || bytes.length < 5
+      || bytes[0] !== 0x25 || bytes[1] !== 0x50 || bytes[2] !== 0x44 || bytes[3] !== 0x46) {
+    throw Object.assign(new Error("File does not start with %PDF — not a PDF."), { code: "not_pdf" });
+  }
+  const sigs = extractSignatures(bytes);
+  if (sigs.length === 0) {
+    throw Object.assign(
+      new Error("No /Sig dict found in this PDF. It may be unsigned, or signed with a flavor this page doesn't understand."),
+      { code: "no_signatures" },
+    );
+  }
+  const outcomes = [];
+  for (let i = 0; i < sigs.length; i += 1) {
+    signal?.throwIfAborted();
+    const sig = sigs[i];
+    const outcome = {
+      index: i, total: sigs.length,
+      byteRangeEnd: sig.byteRangeEnd,
+      historicalRevision: sig.historicalRevision,
+      hasUnsignedAppend: sig.hasUnsignedAppend,
+      hasDssAppend: !!sig.hasDssAppend,
+      pdfLength: bytes.length,
+    };
+    try {
+      outcome.result = await verifySignature(sig, { otsSignal });
+    } catch (e) {
+      outcome.error = e instanceof Error ? e : new Error(String(e));
+    }
+    outcomes.push(outcome);
+    onSignature?.(i, sigs.length, outcome);
+  }
+  return { outcomes, summary: summarizeVerification(outcomes) };
+}
+
+const CHECK_STATES = new Set(["ok", "warn", "fail", "info"]);
+// Check states in the summary: ok | warn | fail | info | pending | skip.
+// "pending" is only ever ots: a genuine calendar proof awaiting Bitcoin.
+const knownValue = (v) => (typeof v === "string" && v && !v.startsWith("(") ? v : null);
+
+// Only the unsigned append failed this signature: its own CMS verified and no
+// other load-bearing check failed.
+function failsOnlyByAppend(outcome) {
+  const checks = outcome.result?.checks;
+  return !!(outcome.hasUnsignedAppend && checks?.cms?.intact
+    && FATAL_CHECK_NAMES.every((name) => name === "cms" || checks[name]?.state !== "fail"));
+}
+
+// Pure, synchronous verdict over verifyPdfBytes outcomes. Returns codes, not
+// sentences, so each page localizes its own copy. The precedence below is the
+// /verify banner's: earlier-revision tampering, then any failed check, then an
+// unsupported CMS, then caveats (identity, untrusted TSA, other), then valid.
+// An unsigned append after an otherwise intact signature is still "invalid"
+// (appended bytes can change what a viewer shows), with the more specific
+// reason modified_after_signing; any other failed check outranks it.
+// Certificate expiry after signing is normal aging, never a failure.
+export function summarizeVerification(outcomes) {
+  const list = Array.isArray(outcomes) ? outcomes : [];
+  let priorBroken = false;
+  let anyFail = false;
+  let anyAppendOnly = false;
+  let anyUncheckedCms = false;
+  let anyCaveat = false;
+  let anyIdentityCaveat = false;
+  let anyTsaUnanchored = false;
+  let allCoreOk = true;
+  const signatures = list.map((outcome) => {
+    const { index, result, error } = outcome;
+    // Literal: nothing at all follows this signature. A structural DSS-only
+    // update after the last signature is accepted by the verdict but reported
+    // separately as dssOnlyAppend.
+    const coversWholeFile = outcome.byteRangeEnd != null && outcome.byteRangeEnd === outcome.pdfLength;
+    const dssOnlyAppend = !!outcome.hasDssAppend;
+    const base = {
+      index, signerName: null, signerEmail: null, signingTime: null, issuer: null, profile: null,
+      coversWholeFile, dssOnlyAppend, byteRangeEnd: outcome.byteRangeEnd ?? 0,
+    };
+    if (error || !result) {
+      anyFail = true;
+      allCoreOk = false;
+      if (outcome.historicalRevision) priorBroken = true;
+      return { ...base, verdict: "invalid",
+        checks: { cms: "fail", chain: "skip", tst: "skip", ots: "skip", evidence: "skip", pq: "skip" } };
+    }
+    const { checks, summary = {} } = result;
+    const trustAnchored = !!checks.chain?.trustAnchored;
+    const appendOnly = failsOnlyByAppend(outcome);
+    const sigFail = !appendOnly && FATAL_CHECK_NAMES.some((name) => checks[name]?.state === "fail");
+    const sigCoreOk = checks.cms?.state === "ok" && trustAnchored;
+    const sigCaveat = FATAL_CHECK_NAMES.some((name) => checks[name]?.state === "warn") || !trustAnchored;
+    if (checks.cms?.state === "warn" && !checks.cms.ok) anyUncheckedCms = true;
+    if (sigFail) anyFail = true;
+    if (appendOnly) anyAppendOnly = true;
+    if (sigCaveat) anyCaveat = true;
+    if (!trustAnchored) {
+      if (summary.tsaUnanchored) anyTsaUnanchored = true;
+      else anyIdentityCaveat = true;
+    }
+    if (!sigCoreOk) allCoreOk = false;
+    if (outcome.historicalRevision && classifyEarlierRevision(result)?.kind === "tampered") priorBroken = true;
+    const stateOf = (name) => {
+      const state = checks[name]?.state;
+      return CHECK_STATES.has(state) ? state : (state === "waiting" ? "pending" : "skip");
+    };
+    return {
+      ...base,
+      verdict: sigFail || appendOnly ? "invalid" : (sigCaveat || !sigCoreOk ? "review" : "valid"),
+      signerName: knownValue(summary.signerName),
+      signerEmail: knownValue(summary.signerEmail),
+      signingTime: knownValue(summary.signingTime),
+      issuer: knownValue(summary.caSubject),
+      profile: knownValue(summary.cmsProfile),
+      checks: Object.fromEntries(FATAL_CHECK_NAMES.map((name) => [name, stateOf(name)])),
+    };
+  });
+  let verdict;
+  let reason;
+  if (!list.length) [verdict, reason] = ["none", "no_signatures"];
+  else if (priorBroken) [verdict, reason] = ["invalid", "earlier_revision_broken"];
+  else if (anyFail) [verdict, reason] = ["invalid", "signature_failed"];
+  else if (anyAppendOnly) [verdict, reason] = ["invalid", "modified_after_signing"];
+  else if (anyUncheckedCms) [verdict, reason] = ["review", "cms_unchecked"];
+  else if (anyCaveat) {
+    verdict = "review";
+    reason = anyIdentityCaveat ? "identity_caveat" : (anyTsaUnanchored ? "tsa_unanchored" : "caveat");
+  } else if (allCoreOk) [verdict, reason] = ["valid", "all_valid"];
+  else [verdict, reason] = ["review", "caveat"];
+  return {
+    verdict, reason,
+    signatureCount: list.length,
+    laterRevisionsUnsigned: list.some((outcome) => outcome.hasUnsignedAppend),
+    signatures,
+  };
+}
 
 // -----------------------------------------------------------------------------
 // UI wiring — only runs in the browser.
@@ -3703,25 +3863,88 @@ function renderResultIntoBlock(block, result) {
   updateAatlTile(block, result);
 }
 
+// Status copy per summarizeVerification reason. The verdict itself comes from
+// the shared summary so this page and the home page cannot disagree.
+function renderVerdictStatus(summary, outcomes) {
+  const n = summary.signatureCount;
+  const intact = n === 1 ? "the signature is cryptographically intact" : `all ${n} signatures are cryptographically intact`;
+  const earlier = (kind) => {
+    for (const o of outcomes) {
+      if (!o.historicalRevision) continue;
+      if (o.error) { if (kind === "tampered") return { index: o.index + 1, detail: o.error.message }; continue; }
+      const c = classifyEarlierRevision(o.result);
+      if (c?.kind === kind) return { index: o.index + 1, detail: c.detail };
+    }
+    return null;
+  };
+  switch (summary.reason) {
+    case "earlier_revision_broken": {
+      const prior = earlier("tampered");
+      setStatus(`Verification complete — signature ${prior?.index ?? "?"} of ${n} (earlier revision) did NOT verify: ${prior?.detail ?? ""}.`, "error");
+      setPanelStatus("Earlier revision failed — expand tiles for detail", "FAIL");
+      return;
+    }
+    case "signature_failed":
+      setStatus("Verification complete — one or more checks did not pass. Expand each tile for details.", "error");
+      setPanelStatus("One or more checks did not pass", "REVIEW");
+      return;
+    case "modified_after_signing":
+      setStatus(`Verification complete — ${intact} over what was signed, but bytes were appended after the last signature and are not covered by any signature. Compare the signed version with the current file before relying on it.`, "error");
+      setPanelStatus("Changed after signing — appended content is not signed", "FAIL");
+      return;
+    case "cms_unchecked":
+      setStatus("Verification incomplete — at least one signature uses a CMS format this verifier does not support.", "warn");
+      setPanelStatus("Unsupported CMS format — expand tiles for detail", "REVIEW");
+      return;
+    case "identity_caveat":
+      setStatus(`Verification complete — ${intact}, but signer identity could not be established for at least one signature. Expand the certificate-chain tile and confirm signer identity separately.`, "warn");
+      setPanelStatus("Cryptographically intact — review identity (self-asserted / not trust-anchored)", "REVIEW");
+      return;
+    case "tsa_unanchored":
+      setStatus(`Verification complete — ${intact}, but the document timestamp's TSA is not trust-anchored. The token is cryptographically valid; this verifier holds no AATL/EUTL store, so trusting that TSA is a policy decision. Expand the certificate-chain tile.`, "warn");
+      setPanelStatus("Cryptographically valid — TSA not trust-anchored", "REVIEW");
+      return;
+    case "all_valid": {
+      const expired = earlier("expired");
+      const expiredNote = expired ? ` Note: signature ${expired.index} of ${n}'s cert expired post-signing (legitimate aging, not tampering).` : "";
+      setStatus(`Verification complete — ${n === 1 ? "signature is valid" : `all ${n} signatures verify over their own signed revisions`}.${expiredNote}`, "ok");
+      setPanelStatus("CMS · X.509 · RFC 3161 · OpenTimestamps · evidence · post-quantum — core checks passed", "PASS", true);
+      return;
+    }
+    default:
+      setStatus(`Verification complete — ${intact}, but at least one carries a caveat. Expand the yellow tiles for details.`, "warn");
+      setPanelStatus("Cryptographically intact — review the caveats", "REVIEW");
+  }
+}
+
 let verifyFileGeneration = 0;
 let verifyFileAbort;
 
+// Events for page modules (verify-report.js, verify-audit.js):
+//   freesign:verify-start    detail { file }
+//   freesign:verify-complete detail { file, bytes, outcomes, summary, auditEvidence, finalPdfSha256 }
+//   freesign:verify-failed   detail { file, message, code? } (code from verifyPdfBytes)
+// and one inbound hook: dispatch freesign:verify-file with detail { file }
+// to verify a File obtained elsewhere (the tab hand-off).
 async function handleFile(file) {
   const generation = ++verifyFileGeneration;
   verifyFileAbort?.abort();
   verifyFileAbort = new AbortController();
   const otsSignal = AbortSignal.any([verifyFileAbort.signal, AbortSignal.timeout(15_000)]);
-  document.dispatchEvent(new CustomEvent("freesign:verify-start"));
+  document.dispatchEvent(new CustomEvent("freesign:verify-start", { detail: { file } }));
   const isCurrent = () => generation === verifyFileGeneration;
+  const fail = (message, code) => document.dispatchEvent(new CustomEvent("freesign:verify-failed", { detail: { file, message, code } }));
   while (els.results.firstChild) els.results.removeChild(els.results.firstChild);
   if (!file || typeof file !== "object" || typeof file.arrayBuffer !== "function") {
     setStatus("Drop one PDF file (folder/text-drag not supported).", "error");
     setPanelStatusInitial();
+    fail("Not a file.", "not_file");
     return;
   }
   if (file.size > MAX_PDF_BYTES) {
     setStatus(`That PDF is ${formatBytes(file.size)} — over the ${formatBytes(MAX_PDF_BYTES)} cap. Refusing to load it in-memory.`, "error");
     setPanelStatus("File too large to verify in-browser", "ERROR");
+    fail("File too large.", "too_large");
     return;
   }
   setStatus(`Verifying ${file.name} (${formatBytes(file.size)}) — fully in this browser, no upload.`);
@@ -3729,133 +3952,51 @@ async function handleFile(file) {
   try {
     const buf = new Uint8Array(await file.arrayBuffer());
     if (!isCurrent()) return;
-    if (buf.length < 5 || buf[0] !== 0x25 || buf[1] !== 0x50 || buf[2] !== 0x44 || buf[3] !== 0x46) {
-      throw new Error("File does not start with %PDF — not a PDF.");
-    }
-    const sigs = extractSignatures(buf);
-    if (sigs.length === 0) throw new Error("No /Sig dict found in this PDF. It may be unsigned, or signed with a flavor this page doesn't understand.");
-    // Multi-signature: render ONE result block per /Sig in document order.
+    // One result block per /Sig in document order, rendered as each finishes.
     // Earlier revisions come first; the latest revision sits at the bottom.
-    // Each block is fully independent — the cert chain, TST, OTS for sig #1
-    // may differ from sig #2 (different signers, different times, possibly
-    // different vendors entirely if the document was countersigned).
-    let priorBroken = null;
-    let priorExpired = null;
-    let anyFail = false;
-    let allCoreOk = true;
-    let anyCaveat = false; // a non-fatal warn (e.g. self-signed leaf) — green banner is withheld
-    let anyUncheckedCms = false;
-    let anyIdentityCaveat = false; // a caveat on the certificate chain (self-asserted / not trust-anchored identity)
-    let anyTsaUnanchored = false; // document timestamp whose TSA is not on a trust root this verifier holds
+    const { outcomes, summary } = await verifyPdfBytes(buf, {
+      otsSignal,
+      signal: verifyFileAbort.signal,
+      onSignature(index, total, outcome) {
+        if (!isCurrent()) return;
+        const block = makeResultBlock(index, total);
+        // parseErrorResult carries every check key the renderer reads, so one
+        // bad signature cannot abort the remaining signatures' blocks.
+        renderResultIntoBlock(block, outcome.error ? parseErrorResult(outcome.error.message) : outcome.result);
+      },
+    });
+    if (!isCurrent()) return;
+    // Only evidence carried by a verified CMS and our pinned FreeSign CA
+    // authenticates the final-attestation key. Evidence's own signature
+    // alone merely proves that somebody controls the embedded key.
     const auditEvidence = [];
-    for (let i = 0; i < sigs.length; i += 1) {
-      const block = makeResultBlock(i, sigs.length);
-      try {
-        const result = await verifySignature(sigs[i], { otsSignal });
+    for (const { result } of outcomes) {
+      if (result?.checks.cms.state === "ok"
+          && result.checks.chain.freeSignTrustAnchored
+          && result.checks.evidence.state === "ok") {
+        const ev = result.checks.evidence.data;
+        const context = await auditEvidenceContext(ev.canonical_payload, ev.public_key_jwk);
         if (!isCurrent()) return;
-        renderResultIntoBlock(block, result);
-        // Only evidence carried by a verified CMS and our pinned FreeSign CA
-        // authenticates the final-attestation key. Evidence's own signature
-        // alone merely proves that somebody controls the embedded key.
-        if (result.checks.cms.state === "ok"
-            && result.checks.chain.freeSignTrustAnchored
-            && result.checks.evidence.state === "ok") {
-          const ev = result.checks.evidence.data;
-          const context = await auditEvidenceContext(ev.canonical_payload, ev.public_key_jwk);
-          if (!isCurrent()) return;
-          if (context) auditEvidence.push(context);
-        }
-        // Every load-bearing check counts, `pq` included: the post-quantum half
-        // lives in the mutable /Contents gap, so stripping or swapping it leaves
-        // cms+chain green — a verdict that ignored checks.pq would show PASS on
-        // exactly the tampering that check exists to catch. Keep this set in
-        // lock-step with FATAL_CHECKS in the OSS mirror's examples/verify-pdf.mjs
-        // (tools/verifier-oss-template/), which claims to mirror it exactly.
-        const sigFail = FATAL_CHECK_NAMES.some((name) => result.checks[name]?.state === "fail");
-        // "warn" (e.g. a self-signed leaf whose identity is self-asserted) is NOT
-        // a green outcome — anyone can mint a self-signed cert claiming any name.
-        // A green result requires an explicitly trusted issuer.
-        const sigCoreOk = result.checks.cms.state === "ok"
-          && result.checks.chain.trustAnchored;
-        const sigCaveat = FATAL_CHECK_NAMES.some((name) => result.checks[name]?.state === "warn")
-          || !result.checks.chain.trustAnchored;
-        if (result.checks.cms.state === "warn" && !result.checks.cms.ok) anyUncheckedCms = true;
-        if (sigFail) anyFail = true;
-        if (sigCaveat) anyCaveat = true;
-        if (!result.checks.chain.trustAnchored) {
-          if (result.summary?.tsaUnanchored) anyTsaUnanchored = true;
-          else anyIdentityCaveat = true;
-        }
-        if (!sigCoreOk) allCoreOk = false;
-        // Surface earlier-revision tampering vs cert-expiry separately:
-        // tampering breaks documents, expiry is normal long-lived aging.
-        if (sigs[i].historicalRevision) {
-          const earlier = classifyEarlierRevision(result);
-          if (!priorBroken && earlier && earlier.kind === "tampered") {
-            priorBroken = { index: i + 1, total: sigs.length, detail: earlier.detail };
-          } else if (!priorExpired && earlier && earlier.kind === "expired") {
-            priorExpired = { index: i + 1, total: sigs.length, detail: earlier.detail };
-          }
-        }
-      } catch (e) {
-        if (!isCurrent()) return;
-        // Per-sig hard failure (parse error etc.) — render the block with
-        // all tiles as fail and continue to the next sig. parseErrorResult
-        // carries every check key the renderer reads, so one bad signature
-        // cannot abort the remaining signatures' blocks.
-        renderResultIntoBlock(block, parseErrorResult(e.message));
-        anyFail = true;
-        allCoreOk = false;
-        if (sigs[i].historicalRevision && !priorBroken) {
-          priorBroken = { index: i + 1, total: sigs.length, detail: e.message };
-        }
+        if (context) auditEvidence.push(context);
       }
     }
-
-    if (priorBroken) {
-      setStatus(`Verification complete — signature ${priorBroken.index} of ${priorBroken.total} (earlier revision) did NOT verify: ${priorBroken.detail}.`, "error");
-      setPanelStatus("Earlier revision failed — expand tiles for detail", "FAIL");
-    } else if (anyFail) {
-      setStatus("Verification complete — one or more checks did not pass. Expand each tile for details.", "error");
-      setPanelStatus("One or more checks did not pass", "REVIEW");
-    } else if (anyUncheckedCms) {
-      setStatus("Verification incomplete — at least one signature uses a CMS format this verifier does not support.", "warn");
-      setPanelStatus("Unsupported CMS format — expand tiles for detail", "REVIEW");
-    } else if (anyCaveat) {
-      // Cryptographically intact, but carrying a caveat. NOT a green banner.
-      // An identity caveat (chain `warn`, e.g. a self-signed leaf / platform
-      // seal) gets the strong wording: the signer identity is self-asserted, so
-      // the recipient must confirm it out of band before trusting it. Other
-      // caveats (e.g. a legacy evidence record in the unsigned set) get the
-      // generic "review the yellow tiles" wording.
-      const intact = sigs.length === 1 ? "the signature is cryptographically intact" : `all ${sigs.length} signatures are cryptographically intact`;
-      if (anyIdentityCaveat) {
-        setStatus(`Verification complete — ${intact}, but signer identity could not be established for at least one signature. Expand the certificate-chain tile and confirm signer identity separately.`, "warn");
-        setPanelStatus("Cryptographically intact — review identity (self-asserted / not trust-anchored)", "REVIEW");
-      } else if (anyTsaUnanchored) {
-        setStatus(`Verification complete — ${intact}, but the document timestamp's TSA is not trust-anchored. The token is cryptographically valid; this verifier holds no AATL/EUTL store, so trusting that TSA is a policy decision. Expand the certificate-chain tile.`, "warn");
-        setPanelStatus("Cryptographically valid — TSA not trust-anchored", "REVIEW");
-      } else {
-        setStatus(`Verification complete — ${intact}, but at least one carries a caveat. Expand the yellow tiles for details.`, "warn");
-        setPanelStatus("Cryptographically intact — review the caveats", "REVIEW");
-      }
-    } else if (allCoreOk) {
-      const expiredNote = priorExpired ? ` Note: signature ${priorExpired.index} of ${priorExpired.total}'s cert expired post-signing (legitimate aging, not tampering).` : "";
-      setStatus(`Verification complete — ${sigs.length === 1 ? "signature is valid" : `all ${sigs.length} signatures verify over their own signed revisions`}.${expiredNote}`, "ok");
-      setPanelStatus("CMS · X.509 · RFC 3161 · OpenTimestamps · evidence · post-quantum — core checks passed", "PASS", true);
-    } else {
-      setStatus("Verification complete — see per-signature details.", "info");
-      setPanelStatus("Verification finished — see per-signature details", "REVIEW");
-    }
+    renderVerdictStatus(summary, outcomes);
     const finalPdfSha256 = auditEvidence.length ? toHex(await sha256(buf)) : undefined;
     if (!isCurrent()) return;
     document.dispatchEvent(new CustomEvent("freesign:verify-complete", {
-      detail: { auditEvidence, finalPdfSha256 },
+      detail: { file, bytes: buf, outcomes, summary, auditEvidence, finalPdfSha256 },
     }));
   } catch (e) {
     if (!isCurrent()) return;
-    setStatus("Could not verify: " + e.message, "error");
-    setPanelStatus("Could not verify this file", "ERROR");
+    if (e?.code === "no_signatures") {
+      // verify-report.js shows the "No signature found" verdict banner.
+      setStatus(null);
+      setPanelStatus("No signature found", "NONE");
+    } else {
+      setStatus("Could not verify: " + e.message, "error");
+      setPanelStatus("Could not verify this file", "ERROR");
+    }
+    fail(e.message, e?.code);
   }
 }
 
@@ -3888,5 +4029,8 @@ els.dropzone.addEventListener("drop", (e) => {
 els.file.addEventListener("change", (e) => {
   const file = e.target.files[0];
   if (file) handleFile(file);
+});
+document.addEventListener("freesign:verify-file", (e) => {
+  if (e.detail?.file) handleFile(e.detail.file);
 });
 }  // bindUi

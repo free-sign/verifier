@@ -86,6 +86,15 @@ for (const sig of sigs) {
   // result.summary.{signerName,signerEmail,signingTime,cmsProfile,caSubject,…}
 }
 
+// Or the whole file plus the same verdict free-sign.com/verify shows:
+import { verifyPdfBytes, summarizeVerification } from "./verify.js";
+const { outcomes, summary } = await verifyPdfBytes(bytes /* , { signal, otsSignal, onSignature } */);
+// summary.verdict ∈ valid | review | invalid | none, summary.reason is a code
+// (all_valid, identity_caveat, modified_after_signing, signature_failed, …),
+// summary.signatures[i] = { verdict, signerName, signingTime, checks,
+//   coversWholeFile (nothing follows it), dssOnlyAppend (only a DSS update follows), … }.
+// summarizeVerification(outcomes) recomputes it synchronously.
+
 // Audit chain (events from GET /api/envelopes/{id}/audit):
 const verdict = await verifyAuditChain(events, attestedHeadHash /* optional */);
 // → { valid, event_count, broken_at, reason, head_checked, head_match, events }
