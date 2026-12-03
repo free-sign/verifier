@@ -20,7 +20,7 @@ unchanged in a browser and in Node ≥ 18 (both provide the WebCrypto, `fetch`,
 `btoa` and `AbortSignal.timeout` globals it uses). Every classical check runs on
 those built-ins alone — the single dependency, `@noble/post-quantum`, is
 imported lazily and only when a PDF carries the ML-DSA post-quantum
-co-signature. The PDF you check never leaves your machine.
+co-signature or the SLH-DSA post-quantum attestation. The PDF you check never leaves your machine.
 
 > **This is a generated mirror.** The library files (`verify.js`,
 > `ots-timestamp.js`, `audit-verify.js`, `session.js`) are copied **byte-for-byte**
@@ -53,7 +53,8 @@ Signature 1 — Jane Doe <jane@example.com>
   RFC 3161 timestamp   ✓ ok
   OpenTimestamps       ✓ ok
   Embedded evidence    ✓ ok
-  Post-quantum (ML-DSA)✓ ok
+  Post-quantum         ✓ ok
+  PQ identity binding  post-quantum (FreeSign attestation)
   ...
 PASS: every signature verifies over its own signed revision and has an explicitly trusted issuer.
 ```
@@ -139,6 +140,7 @@ For **each signature** in the PDF:
 | **OpenTimestamps proofs** | Independent timestamps anchored into the Bitcoin blockchain — datable even if FreeSign and the timestamp authority both vanish. A FreeSign seal carries two, both reported under this one verdict: one over the signed document (`…65834.1.1`) and one over the CMS SignedAttributes (`…65834.1.5`, surfaced as `checks.ots.signedAttrs`) — the latter is what dates the post-quantum key commitment. When an embedded proof is still calendar-only, the verifier queries public OTS calendars for the Bitcoin upgrade before reporting. |
 | **Embedded evidence record** | The consent text, identity method (OTP or passkey), canonical signed payload and request fingerprint FreeSign embedded inside the signature (CMS **signed** attribute `1.3.6.1.4.1.65834.1.2`, under FreeSign's PEN — editing it invalidates the CMS signature; a record found only in the unsigned set — where seals made before 2026-06 carried it — is ignored and reported as a ⚠ caveat, never trusted). |
 | **Post-quantum co-signature** | A second signature over the same signed attributes, made with ML-DSA (FIPS 204). Present only on documents sealed with the post-quantum option on; its public key is committed to *inside* the signed attributes, so the classical signature is what binds it to the signer. Verified with [`@noble/post-quantum`](https://github.com/paulmillr/noble-post-quantum) — the one check that needs `npm install`; every other check runs on Node built-ins. |
+| **Post-quantum attestation** | A FreeSign platform signature made with SLH-DSA-SHA2-128s (FIPS 205, hash-based) by FreeSign's long-term platform key, carried as the CMS **signed** attribute `1.3.6.1.4.1.65834.1.6`. It covers every other signed attribute — the document digest, the signer certificate, the signing time, the evidence record and the ML-DSA key commitment — and, being inside the signed attributes, is dated by the SignedAttributes OpenTimestamps anchor. Reported inside the post-quantum check (`checks.pq.attestation`); `checks.pq.identityBinding` is `"platform"` when a pinned attestation verified and `"classical"` when only the ML-DSA co-signature did. The key is pinned by the SHA-256 of its raw public key: production fingerprints are compiled into `verify.js`, and `FREESIGN_TRUSTED_CAS_URL` also loads the list's `pq_attestation_keys`. A valid signature by a key that is not pinned is never reported as a FreeSign attestation. Seals made before the attestation shipped carry none; their identity binding is classical only, which is informational and does not reduce their validity. |
 | **Audit hash chain** | `verifyAuditChain` replays the per-document event log; every event is hash-chained to the previous one, and the optional attested head catches a re-forged but internally consistent chain. |
 
 For the full signing & cryptography model (ephemeral leaf certs under an
@@ -224,7 +226,9 @@ stay verifiable. Every trusted CA — current and archived — is published:
 - Per CA: `https://free-sign.com/.well-known/free-sign-signing-ca/<sha256>.pem` and `.crl`
 
 `FREESIGN_TRUSTED_CAS_URL=<list URL> node examples/verify-pdf.mjs <pdf>` pins
-the chain to that list and labels signatures under an archived CA.
+the chain to that list and labels signatures under an archived CA; the
+list's `pq_attestation_keys`, when present, also pin the post-quantum
+attestation keys.
 Without an applicable issuer pin, the example reports `REVIEW` and exits with
 status 2. A failed integrity check exits with status 1. Earlier signatures cover
 their own revisions. Only a structurally recognized FreeSign DSS append is

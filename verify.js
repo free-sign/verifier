@@ -69,6 +69,10 @@ const OID = {
   mlDsa44: "2.16.840.1.101.3.4.3.17",
   mlDsa65: "2.16.840.1.101.3.4.3.18",
   mlDsa87: "2.16.840.1.101.3.4.3.19",
+  // SLH-DSA (FIPS 205) — NIST CSOR / RFC 9814. Used only as the algorithm tag
+  // inside the FreeSign platform attestation (…65834.1.6), never as a
+  // SignerInfo algorithm.
+  slhDsaSha2_128s: "2.16.840.1.101.3.4.3.20",
   // SubjectPublicKeyInfo algorithm OIDs.
   ecPublicKey: "1.2.840.10045.2.1",
   // Named curves (parameter inside ecPublicKey AlgorithmIdentifier).
@@ -97,6 +101,12 @@ const OID = {
   //                                signature OCTET STRING }
   freeSignPqCommitment: "1.3.6.1.4.1.65834.1.3",
   freeSignPqSignature: "1.3.6.1.4.1.65834.1.4",
+  // FreeSign post-quantum platform attestation, a SIGNED attribute:
+  //   SEQUENCE { algorithm OID, publicKey OCTET STRING, signature OCTET STRING }
+  // signature = SLH-DSA (pure, empty context) by FreeSign's long-term platform
+  // key over PQ_ATTESTATION_PREFIX || 0x00 || SHA-256(core), where core is the
+  // DER SET OF every other signed attribute. See checks.pq.attestation.
+  freeSignPqAttestation: "1.3.6.1.4.1.65834.1.6",
 };
 
 // ML-DSA parameter sets, keyed by algorithm OID. `keyBytes` / `sigBytes` are
@@ -107,6 +117,25 @@ const ML_DSA_INFO = {
   [OID.mlDsa65]: { label: "ML-DSA-65", module: "ml_dsa65", keyBytes: 1952, sigBytes: 3309 },
   [OID.mlDsa87]: { label: "ML-DSA-87", module: "ml_dsa87", keyBytes: 2592, sigBytes: 4627 },
 };
+
+// SLH-DSA parameter sets accepted in the platform attestation, keyed by OID.
+// Same cheap length pre-check as ML_DSA_INFO (FIPS 205 fixed lengths).
+const SLH_DSA_INFO = {
+  [OID.slhDsaSha2_128s]: { label: "SLH-DSA-SHA2-128s", module: "slh_dsa_sha2_128s", keyBytes: 32, sigBytes: 7856 },
+};
+
+// Domain-separation prefix of the attestation message (followed by one 0x00
+// byte and the 32-byte SHA-256 of the core attribute set).
+const PQ_ATTESTATION_PREFIX = "free-sign.com/pq-attestation/v1";
+
+// SHA-256 fingerprints (lowercase hex, of the raw FIPS 205 public key) of the
+// FreeSign platform attestation keys this verifier trusts with no network
+// call — compiled in like the TSA pins, so the open-source mirror can anchor
+// an attestation offline. Value: "current" | "archived" (archived keys stay
+// valid for attestations made before a rotation). Empty until the production
+// key is created; the browser additionally reads `pq_attestation_keys` from
+// the deployment's trust list (/.well-known/free-sign-signing-cas.json).
+const PQ_ATTESTATION_PINS = new Map([]);
 
 // @noble/post-quantum, loaded on demand — ML-DSA is not in WebCrypto in any
 // shipping browser (nor in workerd), so the only way to check a post-quantum
@@ -131,21 +160,36 @@ export class MlDsaUnavailable extends Error {
   }
 }
 
-let mlDsaModulePromise = null;
-function loadMlDsaModule() {
-  if (!mlDsaModulePromise) {
-    const specifier = typeof document === "undefined"
-      ? "@noble/post-quantum/ml-dsa.js"
-      : "/vendor/noble/post-quantum/ml-dsa.js";
-    mlDsaModulePromise = import(/* webpackIgnore: true */ specifier).catch((e) => {
-      // Do NOT memoize the rejection: one transient load failure would
-      // otherwise poison every later signature in the same page session.
-      mlDsaModulePromise = null;
-      throw new MlDsaUnavailable(`could not load the ML-DSA implementation (${specifier}): ${e.message}`);
-    });
+// Same capability-gap rule for the SLH-DSA implementation used by the
+// platform attestation.
+export class SlhDsaUnavailable extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "SlhDsaUnavailable";
   }
-  return mlDsaModulePromise;
 }
+
+// One lazy loader per @noble/post-quantum entry file, with the browser/Node
+// specifier fork described above.
+function lazyNobleModule(file, label, ErrorClass) {
+  let promise = null;
+  return () => {
+    if (!promise) {
+      const specifier = typeof document === "undefined"
+        ? `@noble/post-quantum/${file}`
+        : `/vendor/noble/post-quantum/${file}`;
+      promise = import(/* webpackIgnore: true */ specifier).catch((e) => {
+        // Do NOT memoize the rejection: one transient load failure would
+        // otherwise poison every later signature in the same page session.
+        promise = null;
+        throw new ErrorClass(`could not load the ${label} implementation (${specifier}): ${e.message}`);
+      });
+    }
+    return promise;
+  };
+}
+const loadMlDsaModule = lazyNobleModule("ml-dsa.js", "ML-DSA", MlDsaUnavailable);
+const loadSlhDsaModule = lazyNobleModule("slh-dsa.js", "SLH-DSA", SlhDsaUnavailable);
 
 /** Resolve an ML-DSA algorithm OID to {label, verify(sig, msg, pubKey)}. */
 async function getMlDsa(oid) {
@@ -160,6 +204,18 @@ async function getMlDsa(oid) {
     // what the Worker's src/pq-signature.js produces.
     verify: (signature, message, publicKey) => impl.verify(signature, message, publicKey),
   };
+}
+
+/** Resolve an SLH-DSA algorithm OID to {label, verify(sig, msg, pubKey)}. */
+async function getSlhDsa(oid) {
+  const info = SLH_DSA_INFO[oid];
+  if (!info) throw new Error("unsupported SLH-DSA algorithm OID " + oid);
+  const mod = await loadSlhDsaModule();
+  const impl = mod[info.module];
+  if (!impl) throw new SlhDsaUnavailable(`SLH-DSA implementation ${info.module} not available`);
+  // FIPS 205 pure mode, empty context (RFC 9814's CMS rule; Cloud KMS exposes
+  // no context parameter).
+  return { ...info, verify: (signature, message, publicKey) => impl.verify(signature, message, publicKey) };
 }
 
 // Mapping from digest OID to WebCrypto hash name + raw byte size.
@@ -1208,6 +1264,9 @@ function parseAttributeSet(buf, setTlv) {
     const valueTlvs = childrenOf(buf, valuesSet);
     out.push({
       oid,
+      // Full Attribute encoding — the platform attestation re-encodes the set
+      // without itself (see pqAttestationCore).
+      raw: buf.slice(cur, attrTlv.indefinite ? attrTlv.eocEnd : attrTlv.end),
       valueCount: valueTlvs.length,
       valueTlv: valueTlvs[0],
       valueBytes: valueTlvs[0] ? buf.slice(valueTlvs[0].start, valueTlvs[0].end) : null,
@@ -2149,15 +2208,25 @@ function setTrustedFreeSignCas(map) {
   trustedFreeSignCasOverride = map === null ? undefined : map;
 }
 
-// Returns Map(sha256hex -> "current"|"archived") of the FreeSign CAs this
-// deployment trusts (current + archived after a CA rotation), or null when
-// no pin applies.
-async function fetchTrustedFreeSignCas() {
-  if (trustedFreeSignCasOverride !== undefined) return trustedFreeSignCasOverride;
-  // Browser /verify runs on the same origin that serves the deployment's
-  // FreeSign CA list. Node-based unit tests import this module without
-  // a browser location; keep those deterministic and skip the live pin there.
-  if (typeof window === "undefined" || typeof fetch !== "function") return null;
+// Test / embedding override for the platform attestation key pins: a
+// Map(sha256hex -> "current"|"archived") that REPLACES the default pin set
+// (an empty Map means "no pins loaded"), or null to restore the default
+// (the compiled PQ_ATTESTATION_PINS, plus the trust list in the browser).
+let trustedPqAttestationKeysOverride;
+function setTrustedPqAttestationKeys(map) {
+  trustedPqAttestationKeysOverride = map === null ? undefined : map;
+}
+
+// The deployment's trust list (/.well-known/free-sign-signing-cas.json),
+// parsed JSON, or NO_TRUST_LIST where no list applies (a served JSON `null`
+// stays `null`, so the CA pin check rejects it as malformed). Browser /verify runs on the
+// same origin that serves it; Node-based unit tests import this module without
+// a browser location — keep those deterministic and skip the live list there.
+// verifySignature wraps this in a per-signature memo so the CA pin and the
+// attestation pins share one fetch.
+const NO_TRUST_LIST = Symbol("no trust list");
+async function fetchTrustListBody() {
+  if (typeof window === "undefined" || typeof fetch !== "function") return NO_TRUST_LIST;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 3000);
   try {
@@ -2166,7 +2235,25 @@ async function fetchTrustedFreeSignCas() {
       signal: controller.signal,
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const body = await res.json();
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function makeTrustListLoader() {
+  let promise = null;
+  return () => (promise ||= fetchTrustListBody());
+}
+
+// Returns Map(sha256hex -> "current"|"archived") of the FreeSign CAs this
+// deployment trusts (current + archived after a CA rotation), or null when
+// no pin applies.
+async function fetchTrustedFreeSignCas(loadTrustList = makeTrustListLoader()) {
+  if (trustedFreeSignCasOverride !== undefined) return trustedFreeSignCasOverride;
+  try {
+    const body = await loadTrustList();
+    if (body === NO_TRUST_LIST) return null;
     const map = new Map();
     for (const ca of (body && Array.isArray(body.cas) ? body.cas : [])) {
       const fp = String(ca && ca.sha256 || "").toLowerCase();
@@ -2177,9 +2264,27 @@ async function fetchTrustedFreeSignCas() {
     return map;
   } catch (e) {
     throw new Error("could not load pinned FreeSign CA fingerprint: " + e.message);
-  } finally {
-    clearTimeout(timer);
   }
+}
+
+// Returns Map(sha256hex -> "current"|"archived") of trusted platform
+// attestation keys; an empty Map means no pins are loaded. A trust list that
+// fails to load leaves only the compiled pins — the CA check reports that
+// failure, the attestation must not invent a second one.
+async function fetchTrustedPqAttestationKeys(loadTrustList = makeTrustListLoader()) {
+  if (trustedPqAttestationKeysOverride !== undefined) return trustedPqAttestationKeysOverride;
+  const pins = new Map(PQ_ATTESTATION_PINS);
+  try {
+    const body = await loadTrustList();
+    for (const k of (body && Array.isArray(body.pq_attestation_keys) ? body.pq_attestation_keys : [])) {
+      const fp = String(k && k.sha256 || "").toLowerCase();
+      if (!/^[0-9a-f]{64}$/.test(fp)) continue;
+      pins.set(fp, k.status === "archived" ? "archived" : "current");
+    }
+  } catch {
+    // Compiled pins only.
+  }
+  return pins;
 }
 
 // A PDF document timestamp (ETSI EN 319 142-1, the PAdES-B-LTA archival
@@ -2229,6 +2334,7 @@ function byteRangeCoversInterval(byteRange, start, end) {
 async function verifySignature(sig, { skipOtsCalendarUpgrade = false, otsSignal } = {}) {
   const cms = parseCms(sig.cmsDer);
   if (!cms.singleSigner) return parseErrorResult("Multiple CMS SignerInfos are unsupported", { review: true });
+  const loadTrustList = makeTrustListLoader();
   let signedRegion;
   const digests = new Map();
   function digestSignedRegion(algorithm) {
@@ -2552,7 +2658,7 @@ async function verifySignature(sig, { skipOtsCalendarUpgrade = false, otsSignal 
       // The TSA chain is still checked cryptographically above; public-list
       // membership (AATL / EUTL) stays a policy decision, same as Check 3.
       if (!isDocTs) {
-        const trustedFreeSignCas = await fetchTrustedFreeSignCas();
+        const trustedFreeSignCas = await fetchTrustedFreeSignCas(loadTrustList);
         if (trustedFreeSignCas) {
           const caSha256 = toHex(await sha256(ca.der));
           const caStatus = trustedFreeSignCas.get(caSha256);
@@ -2921,7 +3027,6 @@ async function verifySignature(sig, { skipOtsCalendarUpgrade = false, otsSignal 
   // Both are FAIL — this attribute pair is FreeSign's own, so a broken pair is
   // never "some other vendor's PDF".
   let pqState = "info";
-  let pqOk = false;
   let pqDetail = "";
   try {
     const commitAttr = findAttr(si.signedAttrs, OID.freeSignPqCommitment);
@@ -2967,7 +3072,6 @@ async function verifySignature(sig, { skipOtsCalendarUpgrade = false, otsSignal 
       // that binds this ML-DSA key to the signer IS the classical signature — if
       // that failed, a self-consistent PQ pair proves only that whoever minted
       // the key signed these attributes, which anyone can do. Caveat, not green.
-      pqOk = cmsOk;
       pqState = cmsOk ? "ok" : "warn";
       const classicalNote = cmsOk
         ? "The classical signature above verifies too, so the key binding holds under today's assumptions"
@@ -3001,6 +3105,26 @@ async function verifySignature(sig, { skipOtsCalendarUpgrade = false, otsSignal 
       pqState = "fail";
       pqDetail = "FAILED: " + e.message;
     }
+  }
+
+  // ---- Check 6b: FreeSign post-quantum platform attestation (…65834.1.6).
+  // Folded into `pq` like the SignedAttributes anchor folds into `ots`: no
+  // tile of its own. Combined verdict: fail if either half fails, else warn if
+  // either warns, else ok if either is ok, else info.
+  const attestation = await evaluatePqAttestation(si, cmsOk, loadTrustList, {
+    present: otsSignedAttrsPresent,
+    state: otsSignedAttrsState,
+  });
+  const pqIdentityBinding = attestation.state === "ok" ? "platform"
+    : (pqState === "ok" ? "classical" : null);
+  const halves = [pqState, attestation.state];
+  const pqCombinedState = halves.includes("fail") ? "fail"
+    : halves.includes("warn") ? "warn"
+    : halves.includes("ok") ? "ok"
+    : "info";
+  if (attestation.present) pqDetail = `${pqDetail} ${attestation.detail}`;
+  if (pqIdentityBinding === "classical" && !attestation.present) {
+    pqDetail += " Identity binding: classical only — this seal carries no verified FreeSign post-quantum attestation (signedAttribute 1.3.6.1.4.1.65834.1.6), so what ties the ML-DSA key to the signer is the classical signature above. Seals made before the attestation shipped do not carry one. Informational; it does not reduce this signature's validity.";
   }
 
   // Display fields.
@@ -3074,7 +3198,13 @@ async function verifySignature(sig, { skipOtsCalendarUpgrade = false, otsSignal 
         },
       },
       evidence: { ok: evidenceState === "ok", state: evidenceState, detail: evidenceDetail, data: evidenceData },
-      pq:    { ok: pqOk,    state: pqState,    detail: pqDetail },
+      pq:    {
+        ok: pqCombinedState === "ok", state: pqCombinedState, detail: pqDetail,
+        // "platform": a pinned FreeSign attestation verified; "classical": the
+        // ML-DSA pair verified but only the classical signature binds it.
+        identityBinding: pqIdentityBinding,
+        attestation,
+      },
     },
   };
 }
@@ -3109,6 +3239,159 @@ export function parsePqSignature(attr) {
     publicKey: attr.buf.slice(kids[1].start, kids[1].end),
     signature: attr.buf.slice(kids[2].start, kids[2].end),
   };
+}
+
+// FreeSignPqAttestation ::= SEQUENCE { algorithm OID, publicKey OCTET STRING,
+//                                      signature OCTET STRING }
+// Strict: exactly one attribute value, exactly three fields.
+export function parsePqAttestation(attr) {
+  if (attr.valueCount !== 1 || !attr.valueTlv) throw new Error("PQ attestation attribute must carry exactly one value");
+  if (attr.valueTlv.tag !== 0x30) throw new Error("PQ attestation attribute value is not a SEQUENCE");
+  const kids = childrenOf(attr.buf, attr.valueTlv);
+  if (kids.length !== 3) throw new Error("PQ attestation attribute must have exactly three fields");
+  if (kids[0].tag !== 0x06) throw new Error("PQ attestation algorithm is not an OID");
+  if (kids[1].tag !== 0x04) throw new Error("PQ attestation publicKey is not an OCTET STRING");
+  if (kids[2].tag !== 0x04) throw new Error("PQ attestation signature is not an OCTET STRING");
+  return {
+    algOid: decodeOid(attr.buf, kids[0].start, kids[0].end),
+    publicKey: attr.buf.slice(kids[1].start, kids[1].end),
+    signature: attr.buf.slice(kids[2].start, kids[2].end),
+  };
+}
+
+// DER SET OF every signed attribute except the attestation, sorted by
+// encoding (X.690 §11.6) — what the attestation signs a digest of.
+export function pqAttestationCore(signedAttrs) {
+  const parts = signedAttrs.filter((a) => a.oid !== OID.freeSignPqAttestation).map((a) => a.raw);
+  parts.sort((a, b) => {
+    const len = Math.min(a.length, b.length);
+    for (let i = 0; i < len; i += 1) if (a[i] !== b[i]) return a[i] - b[i];
+    return a.length - b.length;
+  });
+  const contentLen = parts.reduce((n, p) => n + p.length, 0);
+  const header = [0x31];
+  if (contentLen < 0x80) {
+    header.push(contentLen);
+  } else {
+    const lenBytes = [];
+    for (let n = contentLen; n > 0; n = Math.floor(n / 256)) lenBytes.unshift(n & 0xff);
+    header.push(0x80 | lenBytes.length, ...lenBytes);
+  }
+  const out = new Uint8Array(header.length + contentLen);
+  out.set(header, 0);
+  let off = header.length;
+  for (const p of parts) { out.set(p, off); off += p.length; }
+  return out;
+}
+
+// The exact message the platform key signs for a given core attribute set.
+export async function pqAttestationMessage(core) {
+  const prefix = new TextEncoder().encode(PQ_ATTESTATION_PREFIX);
+  const digest = await sha256(core);
+  const msg = new Uint8Array(prefix.length + 1 + digest.length);
+  msg.set(prefix, 0);
+  msg[prefix.length] = 0x00;
+  msg.set(digest, prefix.length + 1);
+  return msg;
+}
+
+// How the SignedAttributes OpenTimestamps anchor (…65834.1.5) dates an
+// attestation that sits inside the signed attributes — from that anchor's
+// actual verdict, never assumed.
+function attestationDatingText({ present, state }) {
+  if (present && state === "ok") {
+    return "and the SignedAttributes OpenTimestamps anchor (unsignedAttribute 1.3.6.1.4.1.65834.1.5) dates it by the Bitcoin blockchain.";
+  }
+  if (present && state !== "fail" && state !== "warn") {
+    return "and the SignedAttributes OpenTimestamps anchor (unsignedAttribute 1.3.6.1.4.1.65834.1.5) is present but its Bitcoin confirmation has not been verified here (still a calendar commitment, or the block could not be checked), so its quantum-resistant dating is pending.";
+  }
+  return "but this file carries no usable SignedAttributes OpenTimestamps anchor (unsignedAttribute 1.3.6.1.4.1.65834.1.5), so its only dating is the classical RFC 3161 timestamp, if any — not quantum-resistant evidence.";
+}
+
+// Verdict on the platform attestation for one SignerInfo. Never throws.
+// Returns { present, location, state, algorithm, keySha256, pinned, detail }.
+//
+// In signedAttrs the attribute is authenticated by the classical signature,
+// so anything broken about it is a plain `fail`. In unsignedAttrs it is not
+// authenticated: a valid signature by a pinned key still authenticates itself
+// (`ok`, but nothing dates it), anything else is ignored as `warn`.
+async function evaluatePqAttestation(si, cmsOk, loadTrustList, signedAttrsAnchor = { present: false, state: "info" }) {
+  const signedHits = (si.signedAttrs || []).filter((a) => a.oid === OID.freeSignPqAttestation);
+  const unsignedHits = (si.unsignedAttrs || []).filter((a) => a.oid === OID.freeSignPqAttestation);
+  const result = { present: false, location: null, state: "info", algorithm: null, keySha256: null, pinned: false, detail: "" };
+  if (!signedHits.length && !unsignedHits.length) {
+    result.detail = "No FreeSign post-quantum attestation (signedAttribute 1.3.6.1.4.1.65834.1.6).";
+    return result;
+  }
+  result.present = true;
+  const signed = signedHits.length > 0;
+  result.location = signed ? "signed" : "unsigned";
+  const where = signed ? "inside the signed attributes" : "only as a CMS unsignedAttribute";
+  // Unsigned placement: whatever goes wrong, ignore it as a caveat.
+  const ignore = (why) => {
+    result.state = "warn";
+    result.detail = `A FreeSign post-quantum attestation attribute (1.3.6.1.4.1.65834.1.6) is present ${where}, which the classical signature does not cover, and it is ignored: ${why} Anyone can append such an attribute to any PDF, so it does not reduce the validity of the signature above.`;
+    return result;
+  };
+  try {
+    if (signedHits.length > 1) throw new Error("more than one attestation attribute in the signed attributes");
+    if (!signed && unsignedHits.length > 1) return ignore("more than one such attribute.");
+    const att = parsePqAttestation(signed ? signedHits[0] : unsignedHits[0]);
+    const info = SLH_DSA_INFO[att.algOid];
+    if (!info) {
+      if (!signed) return ignore(`unknown algorithm ${att.algOid}.`);
+      // Capability gap, not a verdict — a newer parameter set this verifier
+      // does not know yet.
+      result.state = "warn";
+      result.algorithm = att.algOid;
+      result.detail = `This PDF carries a FreeSign post-quantum attestation with an algorithm this verifier does not support (${att.algOid}), so it was NOT checked. This says nothing about the document; a newer verifier may support it.`;
+      return result;
+    }
+    result.algorithm = info.label;
+    if (att.publicKey.length !== info.keyBytes) throw new Error(`${info.label} public key must be ${info.keyBytes} bytes, got ${att.publicKey.length}`);
+    if (att.signature.length !== info.sigBytes) throw new Error(`${info.label} signature must be ${info.sigBytes} bytes, got ${att.signature.length}`);
+    result.keySha256 = toHex(await sha256(att.publicKey));
+    if (!si.signedAttrs) throw new Error("SignedAttributes missing — nothing for the attestation to cover");
+    const impl = await getSlhDsa(att.algOid);
+    const message = await pqAttestationMessage(pqAttestationCore(si.signedAttrs));
+    if (!impl.verify(att.signature, message, att.publicKey)) {
+      throw new Error(`${info.label} signature did not verify over the other signed attributes`);
+    }
+    const pins = await fetchTrustedPqAttestationKeys(loadTrustList);
+    const pinStatus = pins.get(result.keySha256);
+    result.pinned = !!pinStatus;
+    const keyText = `FreeSign platform key (SHA-256 ${result.keySha256}${pinStatus === "archived" ? ", an archived key" : ""})`;
+    if (!pinStatus) {
+      if (!signed) return ignore(`its signature verifies, but the key (SHA-256 ${result.keySha256}) is not a pinned FreeSign attestation key.`);
+      if (pins.size) throw new Error(`the attestation verifies, but its key (SHA-256 ${result.keySha256}) is not one of FreeSign's published attestation keys`);
+      result.state = "info";
+      result.detail = `A post-quantum attestation ${where} verifies mathematically (${info.label}), but its key (SHA-256 ${result.keySha256}) is not anchored: this verifier has no FreeSign attestation key pins loaded, so it is NOT counted as a FreeSign attestation. Compare the fingerprint with the keys FreeSign publishes.`;
+      return result;
+    }
+    if (!cmsOk) {
+      result.state = "warn";
+      result.detail = `The FreeSign post-quantum attestation (${info.label}) by the ${keyText} verifies, but the classical signature above did NOT — the attested attributes do not verify against this document, so the attestation is not counted.`;
+      return result;
+    }
+    result.state = "ok";
+    result.detail = signed
+      ? `FreeSign post-quantum attestation verified: an ${info.label} (FIPS 205, hash-based) signature by the ${keyText} over every other signed attribute — the document digest, the signer certificate, the signing time, the evidence record and any ML-DSA key commitment. It sits inside the signed attributes, ${attestationDatingText(signedAttrsAnchor)} Identity binding: post-quantum (FreeSign platform attestation).`
+      // Accepted outside signedAttrs on purpose (plan §7, needed for the §9
+      // backfill splice): the signature covers this document's signed core.
+      : `FreeSign post-quantum attestation verified: an ${info.label} (FIPS 205, hash-based) signature by the ${keyText} over the signed attributes. It was found only as an unsignedAttribute, outside the signed attributes, so nothing in this PDF dates it (undated). Identity binding: post-quantum (FreeSign platform attestation).`;
+    return result;
+  } catch (e) {
+    if (e instanceof SlhDsaUnavailable) {
+      if (!signed) return ignore("the SLH-DSA implementation could not be loaded.");
+      result.state = "warn";
+      result.detail = `This PDF carries a FreeSign post-quantum attestation, but the SLH-DSA implementation could not be loaded, so it was NOT checked: ${e.message}. This says nothing about the document. Under Node, run \`npm install @noble/post-quantum\`; in a browser this means the vendored copy under /vendor/noble/ did not load.`;
+      return result;
+    }
+    if (!signed) return ignore(`${e.message}.`);
+    result.state = "fail";
+    result.detail = "FreeSign post-quantum attestation FAILED: " + e.message;
+    return result;
+  }
 }
 
 export function extractTstInfo(tstContentInfoDer) {
@@ -3381,7 +3664,10 @@ export function parseErrorResult(message, { review = false } = {}) {
       tst:      { ok: false, state, detail: notEval },
       ots:      { ok: false, state, detail: notEval, blockHash: null },
       evidence: { ok: false, state, detail: notEval },
-      pq:       { ok: false, state, detail: notEval },
+      pq:       {
+        ok: false, state, detail: notEval, identityBinding: null,
+        attestation: { present: false, location: null, state, algorithm: null, keySha256: null, pinned: false, detail: notEval },
+      },
     },
   };
 }
@@ -3397,6 +3683,7 @@ export {
   OID, DIGEST_INFO, SIGALG_INFO, CURVE_INFO,
   setBlockstreamLookupEnabled,
   setTrustedFreeSignCas,
+  setTrustedPqAttestationKeys,
   findBitcoinAttestation,
   tryUpgradeOtsTimestamp,
   evaluateEmbeddedOtsProof,
@@ -3848,10 +4135,10 @@ function renderResultIntoBlock(block, result) {
   renderCheck(block.querySelector("[data-check='tst']"),   result.checks.tst.state,   tstSummary[result.checks.tst.state]     || "", result.checks.tst.detail);
   renderCheck(block.querySelector("[data-check='ots']"),   result.checks.ots.state,   otsSummary[result.checks.ots.state]     || "", result.checks.ots.detail);
   const pqSummary = {
-    ok:   "Post-quantum ML-DSA co-signature verified over the same signed attributes as the classical signature.",
-    fail: "Post-quantum co-signature is present but broken, or the signed commitment to it was left dangling — see details.",
-    info: "No post-quantum co-signature. A FreeSign-specific addition; no other vendor emits one and no viewer requires it. Doesn't reduce signature validity.",
-    warn: "Post-quantum co-signature present but not counted — either it isn't bound to the signer, the classical signature above failed, or the ML-DSA library could not be loaded. See details.",
+    ok:   "Post-quantum protection verified — the ML-DSA co-signature and/or the FreeSign post-quantum attestation over the signed attributes. See details for the identity binding.",
+    fail: "Post-quantum co-signature or attestation is present but broken, or the signed commitment to it was left dangling — see details.",
+    info: "No verified post-quantum co-signature or attestation. A FreeSign-specific addition; no other vendor emits one and no viewer requires it. Doesn't reduce signature validity.",
+    warn: "Post-quantum material present but not counted — either it isn't bound to the signer, the classical signature above failed, or a post-quantum library could not be loaded. See details.",
   };
   renderCheck(block.querySelector("[data-check='evidence']"), result.checks.evidence.state, evidenceSummary[result.checks.evidence.state] || "", result.checks.evidence.detail);
   // The PQ tile is optional in the DOM: older cached verify.html has no such

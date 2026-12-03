@@ -13,9 +13,12 @@
 // pins the certificate chain to the published list of FreeSign CAs (current +
 // archived after a CA rotation); a signature under an archived CA is reported
 // as such. Unset → no pin (chain is checked against the embedded CA only).
+// The same list's `pq_attestation_keys` (when present) pins the FreeSign
+// post-quantum attestation keys; verify.js also carries compiled-in pins for
+// the production keys.
 
 import { readFileSync } from "node:fs";
-import { extractSignatures, verifySignature, setTrustedFreeSignCas } from "../verify.js";
+import { extractSignatures, verifySignature, setTrustedFreeSignCas, setTrustedPqAttestationKeys } from "../verify.js";
 
 const path = process.argv[2];
 if (!path) {
@@ -34,13 +37,18 @@ if (process.env.FREESIGN_TRUSTED_CAS_URL) {
     console.error(`Could not load trusted CA list: HTTP ${res.status}`);
     process.exit(2);
   }
-  const { cas = [] } = await res.json();
+  const { cas = [], pq_attestation_keys: pqKeys = [] } = await res.json();
   const pins = new Map(cas.map((ca) => [String(ca.sha256).toLowerCase(), ca.status === "archived" ? "archived" : "current"]));
   if (!pins.size || [...pins.keys()].some((pin) => !/^[0-9a-f]{64}$/.test(pin))) {
     console.error("The trusted CA list contains no usable fingerprints.");
     process.exit(2);
   }
   setTrustedFreeSignCas(pins);
+  // Only override the compiled-in attestation pins when the list publishes some.
+  const pqPins = new Map((Array.isArray(pqKeys) ? pqKeys : [])
+    .map((k) => [String(k && k.sha256).toLowerCase(), k && k.status === "archived" ? "archived" : "current"])
+    .filter(([fp]) => /^[0-9a-f]{64}$/.test(fp)));
+  if (pqPins.size) setTrustedPqAttestationKeys(pqPins);
 }
 
 const bytes = new Uint8Array(readFileSync(path));
@@ -86,6 +94,9 @@ console.log(`Signatures found: ${sigs.length}\n`);
 // `pq` is absent from PDFs produced before the post-quantum co-signature
 // existed (and from every non-FreeSign PDF), where it reports state "info" —
 // the guard below tolerates a library old enough not to emit the key at all.
+// `pq` covers both the ML-DSA co-signature and the FreeSign post-quantum
+// attestation (a signed attribute, so a broken one is a "fail");
+// `pq.identityBinding` says which of them binds the signer's identity.
 // It also reports "warn" rather than "fail" when @noble/post-quantum is not
 // installed: a missing library is a capability gap here, not a verdict about
 // the document.
@@ -119,7 +130,16 @@ for (let i = 0; i < sigs.length; i += 1) {
   console.log(`  RFC 3161 timestamp   ${mark(c.tst)}`);
   console.log(`  OpenTimestamps       ${mark(c.ots)}`);
   console.log(`  Embedded evidence    ${mark(c.evidence)}`);
-  if (c.pq) console.log(`  Post-quantum (ML-DSA)${mark(c.pq)}`);
+  if (c.pq) {
+    console.log(`  Post-quantum         ${mark(c.pq)}`);
+    // "platform": a pinned FreeSign post-quantum attestation verified;
+    // "classical": the ML-DSA co-signature verified, but only the classical
+    // signature binds its key to the signer.
+    const binding = c.pq.identityBinding === "platform" ? "post-quantum (FreeSign attestation)"
+      : c.pq.identityBinding === "classical" ? "classical only"
+      : "—";
+    console.log(`  PQ identity binding  ${binding}`);
+  }
   console.log(`  Signing time         ${r.summary.signingTime}`);
   console.log(`  Profile              ${r.summary.cmsProfile}`);
   console.log(`  Signed coverage      ${r.summary.signedCoverage}`);
