@@ -685,9 +685,9 @@ For a non-technical recipient who just got a FreeSign-signed PDF:
 
 The product creates a simple electronic signature receipt, a visible local
 PDF stamp, and a CMS PKCS#7 per-user signature embedded into the PDF as a
-/Sig field (SubFilter `adbe.pkcs7.detached` for max reader compatibility;
-PAdES-B-T profile is encoded in the CMS attributes themselves, recognised
-by DSS / pyHanko regardless of the subfilter label).
+/Sig field (SubFilter `ETSI.CAdES.detached`, PAdES-B-T baseline — the EU
+DSS validator classifies it as PAdES-BASELINE-T; the signing time is the
+/M entry plus the RFC 3161 timestamp).
 
 The signed file is structured as a multi-revision PDF: the base
 document is preserved as revision 1, and the signature lives in an

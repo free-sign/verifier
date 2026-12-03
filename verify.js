@@ -2072,6 +2072,21 @@ function forEachDirectKey(dictText, onKey) {
   }
 }
 
+// PDF date string (ISO 32000 §7.9.4): D:YYYYMMDDHHmmSS followed by Z,
+// +HH'mm' or -HH'mm'. Returns null when absent, malformed, out of range, or
+// without a timezone (a local time with no offset is not an exact instant).
+export function parsePdfDate(text) {
+  const m = /^D:(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(?:(Z)(?:00'?00'?)?|([+-])(\d{2})'?(\d{2})'?)$/.exec(text || "");
+  if (!m) return null;
+  const [y, mo, d, h, mi, se] = m.slice(1, 7).map(Number);
+  const tzH = m[8] ? Number(m[9]) : 0;
+  const tzM = m[8] ? Number(m[10]) : 0;
+  if (mo < 1 || mo > 12 || d < 1 || h > 23 || mi > 59 || se > 59 || tzH > 23 || tzM > 59) return null;
+  if (d > new Date(Date.UTC(y, mo, 0)).getUTCDate()) return null;
+  const offsetMs = (m[8] === "-" ? -1 : 1) * (tzH * 60 + tzM) * 60000;
+  return new Date(Date.UTC(y, mo - 1, d, h, mi, se) - offsetMs);
+}
+
 function parseSigDictField(dictText, key) {
   // Parse a direct /Key (literal string) entry. Nested dictionaries do not
   // contribute. PDF literal strings allow balanced parens, octal escapes
@@ -2427,8 +2442,14 @@ async function verifySignature(sig, { skipOtsCalendarUpgrade = false, otsSignal 
       }
     }
   }
+  // Signer-claimed time: the CMS signing-time attribute (legacy seals), else
+  // the signature dictionary /M — PAdES baseline forbids the attribute, so
+  // seals from 2026-12 carry the time only in /M (covered by the ByteRange)
+  // and the TST.
   const signingTimeAttr = findAttr(si.signedAttrs, OID.signingTimeAttr);
-  const signerClaimedAt = signingTimeAttr ? decodeTime(signingTimeAttr.buf, signingTimeAttr.valueTlv) : null;
+  const signerClaimedAt = signingTimeAttr
+    ? decodeTime(signingTimeAttr.buf, signingTimeAttr.valueTlv)
+    : parsePdfDate(parseSigDictField(sig.sigDictText || "", "M"));
 
   // ---- Check 1: cryptographic signature (universal: RSA + ECDSA).
   // Enforces (in order): supported sigAlg, well-formed SignedAttributes,
@@ -3382,7 +3403,7 @@ async function evaluatePqAttestation(si, cmsOk, loadTrustList, signedAttrsAnchor
     }
     result.state = "ok";
     result.detail = signed
-      ? `FreeSign post-quantum attestation verified: an ${info.label} (FIPS 205, hash-based) signature by the ${keyText} over every other signed attribute — the document digest, the signer certificate, the signing time, the evidence record and any ML-DSA key commitment. It sits inside the signed attributes, ${attestationDatingText(signedAttrsAnchor)} Identity binding: post-quantum (FreeSign platform attestation).`
+      ? `FreeSign post-quantum attestation verified: an ${info.label} (FIPS 205, hash-based) signature by the ${keyText} over every other signed attribute — the document digest, the signer certificate, the evidence record and any ML-DSA key commitment. It sits inside the signed attributes, ${attestationDatingText(signedAttrsAnchor)} Identity binding: post-quantum (FreeSign platform attestation).`
       // Accepted outside signedAttrs on purpose (plan §7, needed for the §9
       // backfill splice): the signature covers this document's signed core.
       : `FreeSign post-quantum attestation verified: an ${info.label} (FIPS 205, hash-based) signature by the ${keyText} over the signed attributes. It was found only as an unsignedAttribute, outside the signed attributes, so nothing in this PDF dates it (undated). Identity binding: post-quantum (FreeSign platform attestation).`;
