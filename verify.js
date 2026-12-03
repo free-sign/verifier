@@ -132,10 +132,17 @@ const PQ_ATTESTATION_PREFIX = "free-sign.com/pq-attestation/v1";
 // FreeSign platform attestation keys this verifier trusts with no network
 // call — compiled in like the TSA pins, so the open-source mirror can anchor
 // an attestation offline. Value: "current" | "archived" (archived keys stay
-// valid for attestations made before a rotation). Empty until the production
-// key is created; the browser additionally reads `pq_attestation_keys` from
-// the deployment's trust list (/.well-known/free-sign-signing-cas.json).
-const PQ_ATTESTATION_PINS = new Map([]);
+// valid for attestations made before a rotation). The browser additionally
+// reads `pq_attestation_keys` from the deployment's trust list
+// (/.well-known/free-sign-signing-cas.json). Because this map is non-empty, an
+// attestation by any other key fails unless a caller replaces the pin set
+// with setTrustedPqAttestationKeys.
+const PQ_ATTESTATION_PINS = new Map([
+  // Production key, Cloud KMS projects/free-sign-com/…/cryptoKeys/pq-attestation
+  // version 1 (SLH-DSA-SHA2-128s), published 2026-12-03 and OpenTimestamps-
+  // dated in /.well-known/free-sign-pq-attestation-key/1b31dcd6469aeca9e5797071948d8c5cabf569dced2c9d842c72facb1766b483.json(.ots).
+  ["1b31dcd6469aeca9e5797071948d8c5cabf569dced2c9d842c72facb1766b483", "current"],
+]);
 
 // @noble/post-quantum, loaded on demand — ML-DSA is not in WebCrypto in any
 // shipping browser (nor in workerd), so the only way to check a post-quantum

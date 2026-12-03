@@ -146,6 +146,14 @@ piece.
   It is also `"warn"` rather than `"fail"` when `@noble/post-quantum` is not
   installed: a missing library is a capability gap here, not a verdict about the
   document.
+- **The platform attestation folds into `pq`.** `checks.pq.attestation` carries
+  its verdict and `checks.pq.identityBinding` is `"platform"` when a FreeSign
+  attestation by a pinned key verified, `"classical"` when the ML-DSA binding
+  rests on the classical signature only (every seal before 2026-12-03). The
+  production key fingerprint is compiled in; an attestation by any other key in
+  the signed attributes is a `"fail"`. Replace the pin set with
+  `setTrustedPqAttestationKeys(map | null)` (for example from
+  `pq_attestation_keys` in the trust list).
 - **Not on the Adobe AATL.** FreeSign runs its own CA, so Adobe Reader shows a
   yellow trust banner by default — a *trust-list* statement, not an *integrity*
   failure. A FreeSign signature can be cryptographically perfect and still show
@@ -160,7 +168,7 @@ piece.
 | **RFC 3161 timestamp** | An independent timestamp authority attests *when* the signature was made (PAdES-B-T signature-time-stamp). A PDF document timestamp (`eContentType` id-ct-TSTInfo) is verified separately: CMS signer digest over the encapsulated TSTInfo, `messageImprint` over the ByteRange. Profile `document timestamp`, or `PAdES-B-LTA document timestamp` when it covers an earlier signature. The TSA chain is cryptographically checked and, with no AATL/EUTL store, reported as not trust-anchored rather than a green attestation. |
 | **OpenTimestamps proofs** | Timestamps anchored into the Bitcoin blockchain — datable even if FreeSign and the timestamp authority vanish. A seal carries **two**, both reported under this one verdict: one over the signed document (`…65834.1.1`), committing to the signature's **ByteRange SHA-256** (`result.summary.byteRangeSha256`), **not** `SHA-256(signed.pdf)`; and one over the CMS SignedAttributes (`…65834.1.5`, surfaced as `checks.ots.signedAttrs`), which is what dates the post-quantum key commitment. |
 | **Embedded evidence record** | Consent text, identity method (OTP or passkey), canonical signed payload, and request fingerprint, embedded as a CMS **signed** attribute `1.3.6.1.4.1.65834.1.2` (FreeSign's PEN) — editing it invalidates the CMS signature, and a record found only in the *unsigned* set (pre-2026-06 seals, or appended by anyone) is ignored and reported as a non-fatal `warn` caveat — never trusted. |
-| **Post-quantum co-signature** | A second signature over the same SignedAttributes, made with ML-DSA (FIPS 204) and verified with `@noble/post-quantum`. Present only on seals made with the post-quantum option on. Its public key is committed to *inside* the signed attributes (`…65834.1.3`), so today's classical signature is what binds that key to the signer; the signature itself rides as unsignedAttribute `…65834.1.4`. |
+| **Post-quantum co-signature** | A second signature over the same SignedAttributes, made with ML-DSA (FIPS 204) and verified with `@noble/post-quantum`. Present only on seals made with the post-quantum option on. Its public key is committed to *inside* the signed attributes (`…65834.1.3`), so today's classical signature is what binds that key to the signer; the signature itself rides as unsignedAttribute `…65834.1.4`. New seals also carry FreeSign's SLH-DSA (FIPS 205) platform attestation, signed attribute `…65834.1.6`, verified against FreeSign's published key — reported inside this check. |
 | **Audit hash chain** | `verifyAuditChain` replays the per-document event log; every event is hash-chained to the previous one, and the optional attested head catches a re-forged-but-consistent chain. |
 
 ## Cross-check with other tools
@@ -453,6 +461,19 @@ browser session — refresh without ?envelope=… to start a new ceremony."
   (`…1.4`), over the same SignedAttributes bytes the classical signature
   covers. Its absence on an older PDF is informational, never a defect;
   this repo's `verifySignature` reports it as `checks.pq`.
+  New seals (since 2026-12-03) also carry a FreeSign **post-quantum
+  platform attestation**, reported as
+  `pq_attestation: {algorithm, key_sha256, signature_sha256}` (null when
+  it was off for that seal): a signed attribute (OID
+  `1.3.6.1.4.1.65834.1.6`) holding FreeSign's SLH-DSA-SHA2-128s (FIPS 205)
+  signature over SHA-256 of every other signed attribute. It shows that
+  FreeSign's platform key vouched for this signer's attributes, including
+  the ML-DSA key commitment; the signer's certificate stays classical and
+  the legal class is unchanged. Current key SHA-256 `1b31dcd6469aeca9e5797071948d8c5cabf569dced2c9d842c72facb1766b483`,
+  published as `pq_attestation_keys` in
+  `/.well-known/free-sign-signing-cas.json`. A KMS failure is 502
+  `pq_attestation_unavailable` with nothing committed — retry /seal.
+  `evidence_json` is capped at 5,500 bytes (larger records are dropped).
   When the deployment publishes a FreeSign CA CRL the response also
   carries `dss: {ca_cert_base64, crl_base64}`; the browser then appends
   one more incremental update — a `/DSS` revision with the cert chain +
@@ -606,9 +627,11 @@ sign the final PDF bytes, so they cannot live inside those bytes):
   land after the BTC-upgrade cron runs (~1-2 h). Each seal has two anchors
   (`kind`: `byterange` = the document, `signed_attrs` =
   SHA-256(SignedAttributes)); `/api/receipts/{id}` lists both.
-- Post-quantum receipt: `pq_signature: {variant, pubkey_sha256,
-  signature_sha256}` — null on a classical-only deployment, and absent
-  from documents sealed before the co-signature shipped.
+- Post-quantum material is not part of this receipt: `pq_signature`
+  (`{variant, pubkey_sha256, signature_sha256}`) and `pq_attestation`
+  (`{algorithm, key_sha256, signature_sha256}`, null for seals made before
+  2026-12-03) are returned only by `/seal` and `/platform-seal`; the
+  signed PDF itself carries both halves.
 - Final attestation: `final_pdf_sha256`, `final_payload`,
   `final_signature_base64url`.
 
