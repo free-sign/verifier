@@ -11,6 +11,15 @@ signature without ever receiving the PDF. The PDF must stay local to the user,
 browser, headless browser, or agent runtime. Do not upload PDF bytes to
 FreeSign APIs or MCP tools.
 
+Signatures carry an EU-qualified electronic timestamp (eIDAS): an
+RFC 3161 token from a qualified trust service provider on the EU Trusted List
+(AlfaSign), presumed accurate as to date, time and data integrity under
+Regulation (EU) No 910/2014 Art. 41(2) and recognised as qualified in all EU
+Member States under eIDAS. It is free and needs no account. A standard timestamp is the
+automatic fallback; `/verify` shows which one a document carries. The
+timestamp is qualified; the signature remains an advanced electronic
+signature (AdES), not a QES.
+
 This file ships **inside the open-source verifier repo**
 (`github.com/free-sign/verifier`). That repo is a generated, library-only
 mirror of the verification code that runs at `free-sign.com/verify` — so the
@@ -711,7 +720,7 @@ describe FreeSign as AATL-trusted or QES. For repeat recipients who want Adobe
 Reader/Acrobat to trust the FreeSign CA on their own device, point them to
 `https://free-sign.com/guides/trust-freesign-in-adobe` (a local Adobe trust
 setting, not global Adobe Approved Trust List membership). By default the
-signature is PAdES-B-T: an EU-qualified RFC 3161 timestamp (eIDAS Art. 42,
+signature is PAdES-B-T: an EU-qualified RFC 3161 timestamp (eIDAS,
 from a qualified trust service provider; a standard Sectigo timestamp is the
 automatic fallback) is
 embedded in the SignerInfo's `signatureTimeStampToken` unsigned attribute,
