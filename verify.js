@@ -955,7 +955,13 @@ const TSA_ISSUER_PINS = [
   "38b52fe70bdde4ecf34d77498d7cbfe48efd83294dca04de01868f7735d2db79",
   "ca0b1554ecd901ea19dcad8749e9f2648c8d6dfcea1add9d2c2109415bb82ccd",
   "281734d4592d1291d27190709cb510b07e22c405d5e0d6119b70e73589f98acf",
+  // AlfaSign CA Qualified — EU-qualified TSA (eIDAS Art. 42, EU Trusted List).
+  "6483f01d5503f688f24ce33e3e1a10d419404e3dfee6f6bfff6ec123b0224088",
 ];
+// Pinned issuers whose timestamps are EU-qualified; the tst detail names them.
+export const QUALIFIED_TSA_ISSUERS = new Map([
+  ["6483f01d5503f688f24ce33e3e1a10d419404e3dfee6f6bfff6ec123b0224088", "EU-qualified timestamp (AlfaSign, EU Trusted List)"],
+]);
 
 export async function verifyTimestampCms(der, { pinnedIssuers = TSA_ISSUER_PINS, documentTimestamp = false, request } = {}) {
   const { eContent, ...info } = extractTstInfo(der);
@@ -967,10 +973,13 @@ export async function verifyTimestampCms(der, { pinnedIssuers = TSA_ISSUER_PINS,
   const signer = check.signerCert;
   for (const issuer of cms.certs) {
     if (!check.certBound || issuer === signer || !bytesEq(signer.issuerDer, issuer.subjectDer)) continue;
-    if (!pinnedIssuers.includes(toHex(await sha256(issuer.der)))) continue;
+    const issuerSha256 = toHex(await sha256(issuer.der));
+    if (!pinnedIssuers.includes(issuerSha256)) continue;
     if (!issuer.basicConstraintsCa || !issuer.keyUsageKeyCertSign
         || info.genTime < issuer.notBefore || info.genTime > issuer.notAfter) continue;
-    if ((await verifyCertSignature(signer, issuer)).ok) return { ...info, ...check, trusted: true };
+    if ((await verifyCertSignature(signer, issuer)).ok) {
+      return { ...info, ...check, trusted: true, qualifiedLabel: QUALIFIED_TSA_ISSUERS.get(issuerSha256) || null };
+    }
   }
   return { ...info, ...check, trusted: false };
 }
@@ -2794,7 +2803,8 @@ async function verifySignature(sig, { skipOtsCalendarUpgrade = false, otsSignal 
       const trust = signatureTst.trusted
         ? "The TSA certificate chains to a pinned timestamping CA."
         : "The TSA is not trust-anchored. Its genTime is not used as signing time.";
-      tstDetail = `RFC 3161 token bound to the outer signature. TSA: ${signatureTst.signerCert.subjectString}. genTime: ${signatureTst.genTime.toISOString()}. ${trust}`;
+      const qualified = signatureTst.trusted && signatureTst.qualifiedLabel ? `${signatureTst.qualifiedLabel}. ` : "";
+      tstDetail = `${qualified}RFC 3161 token bound to the outer signature. TSA: ${signatureTst.signerCert.subjectString}. genTime: ${signatureTst.genTime.toISOString()}. ${trust}`;
     }
   } catch (e) {
     if (isDocTs) tstSignedAt = null;

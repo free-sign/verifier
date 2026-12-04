@@ -449,7 +449,9 @@ browser session — refresh without ?envelope=… to start a new ceremony."
   ByteRange hash). Idempotent: same `byterange_sha256` returns the cached
   CMS (and the previously-issued leaf cert). The response carries
   `seal_profile = "PAdES-B-T"` when an RFC 3161 timestamp was attached
-  (Sectigo by default) and `"PAdES-B-B"` when no TSA is configured.
+  (EU-qualified by default, with the standard Sectigo TSA as automatic
+  fallback — `seal_tst_tsa_kind` says which: `"qualified"` | `"standard"`)
+  and `"PAdES-B-B"` when no TSA is configured.
   On free-sign.com every seal additionally carries an ML-DSA (FIPS 204)
   post-quantum co-signature, reported as
   `pq_signature: {variant, pubkey_sha256, signature_sha256}` (null on a
@@ -709,7 +711,9 @@ describe FreeSign as AATL-trusted or QES. For repeat recipients who want Adobe
 Reader/Acrobat to trust the FreeSign CA on their own device, point them to
 `https://free-sign.com/guides/trust-freesign-in-adobe` (a local Adobe trust
 setting, not global Adobe Approved Trust List membership). By default the
-signature is PAdES-B-T: an RFC 3161 timestamp from Sectigo is
+signature is PAdES-B-T: an EU-qualified RFC 3161 timestamp (eIDAS Art. 42,
+from a qualified trust service provider; a standard Sectigo timestamp is the
+automatic fallback) is
 embedded in the SignerInfo's `signatureTimeStampToken` unsigned attribute,
 anchoring the signing time to a trusted external clock independent of the
 Worker. FreeSign is designed to evolve toward eIDAS advanced-signature evidence
