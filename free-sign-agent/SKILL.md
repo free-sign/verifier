@@ -484,7 +484,11 @@ browser session — refresh without ?envelope=… to start a new ceremony."
   published as `pq_attestation_keys` in
   `/.well-known/free-sign-signing-cas.json`. A KMS failure is 502
   `pq_attestation_unavailable` with nothing committed — retry /seal.
-  `evidence_json` is capped at 5,500 bytes (larger records are dropped).
+  The embedded evidence record is composed by the server from its own
+  `/sign` record (`evidence_source: "server"`); a request `evidence_json`
+  is ignored. It is capped at 5,500 bytes (a larger record is left out).
+  A new CMS is minted only within 1 hour of `/sign` (409
+  `seal_window_expired`).
   When the deployment publishes a FreeSign CA CRL the response also
   carries `dss: {ca_cert_base64, crl_base64}`; the browser then appends
   one more incremental update — a `/DSS` revision with the cert chain +
@@ -518,8 +522,9 @@ browser session — refresh without ?envelope=… to start a new ceremony."
   variant (`freesign_verified_seal`). The browser prepares a separate
   placeholder and sends only its `byterange_sha256`; the Worker signs with
   the configured organization seal signer. Requires session action
-  `platform-seal` and is enabled only when `SIGNATURE_VARIANTS` includes
-  `freesign_verified_seal`.
+  `platform-seal` and is off by default: 409 `signature_variant_disabled`
+  unless `SIGNATURE_VARIANTS` includes `freesign_verified_seal`
+  (free-sign.com issues `signer_certificate` only).
 - `POST /api/envelopes/{id}/finalize`: store the locally sealed PDF hash and a
   second ECDSA signature made with the same browser key as `/sign`. Idempotent
   — returns 409 `already_finalized` on a repeat; treat that as success and

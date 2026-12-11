@@ -22,6 +22,7 @@ import { canonicalJson } from "./session.js";
 import { auditEvidenceContext } from "./audit-verify.js";
 import { replayBitcoinAttestations, upgradeTimestampFromTree } from "./ots-timestamp.js";
 import { isFreeSignDssAppend } from "./verify-pdf-revision.js";
+import { evaluateDocumentBinding } from "./verify-document-binding.js";
 
 // -----------------------------------------------------------------------------
 // OID constants — kept byte-identical with the server-side CMS module.
@@ -3033,6 +3034,17 @@ async function verifySignature(sig, { skipOtsCalendarUpgrade = false, otsSignal 
                 evidenceState = "fail";
                 evidenceDetail = `FreeSign evidence record: passkey assertion check failed — ${waErr.message}.`;
               }
+            }
+            // FS-3: the record must name the document this signature was
+            // appended to (public/verify-document-binding.js). Needs the file.
+            if (evidenceState === "ok" && sig.pdfBytes && Number.isInteger(sig.bracketStart)) {
+              const binding = await evaluateDocumentBinding({
+                pdfBytes: sig.pdfBytes, contentsStart: sig.bracketStart, evidence: ev,
+              });
+              evidenceState = binding.state;
+              evidenceDetail = binding.state === "fail"
+                ? `FreeSign evidence record: ${binding.detail}`
+                : `${evidenceDetail} ${binding.detail}`;
             }
           }
         } else {

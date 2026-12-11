@@ -74,7 +74,7 @@ console.log(`Signatures found: ${sigs.length}\n`);
 //
 // Fatal-for-integrity classification mirrors free-sign.com/verify: a check fails
 // ONLY when its state is "fail". "warn" is a real, distinct outcome (e.g. the
-// self-signed freesign_verified_seal platform-seal cert, enabled by default) —
+// self-signed freesign_verified_seal platform-seal cert, off by default) —
 // a valid signature carrying a trust caveat, NOT a failure.
 //
 // IMPORTANT: a "fail" in ANY of the six load-bearing checks (cms, chain, tst,
